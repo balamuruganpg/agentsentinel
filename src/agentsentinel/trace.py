@@ -228,6 +228,8 @@ class Step:
     # object or one list; same-named keys from sibling objects do not cross.
     field_origins: tuple[int, ...] = ()
     field_indexes: tuple[int, ...] = ()
+    # Only list containers supply argv elements to the shell analyzer.
+    field_list_origins: frozenset[int] | None = None
 
     @property
     def text(self) -> str:
@@ -244,7 +246,11 @@ def _strings(
     *,
     omit_steps: bool = False,
 ) -> tuple[
-    tuple[str, ...], tuple[tuple[str, str], ...], tuple[int, ...], tuple[int, ...]
+    tuple[str, ...],
+    tuple[tuple[str, str], ...],
+    tuple[int, ...],
+    tuple[int, ...],
+    frozenset[int],
 ]:
     # Iteration and identity tracking also tolerate cyclic non-JSON Python inputs.
     # Each string remembers the container that held it and its source index.
@@ -256,6 +262,7 @@ def _strings(
     fields: list[tuple[str, str]] = []
     origins: list[int] = []
     indexes: list[int] = []
+    list_origins: set[int] = set()
     next_id = 1
     while pending:
         field, item, origin, index = pending.pop()
@@ -286,11 +293,18 @@ def _strings(
                     children.append((child_field, child, container, key_index))
                 pending.extend(children)
             else:
+                list_origins.add(container)
                 pending.extend(
                     (field, child, container, child_index)
                     for child_index, child in enumerate(item)
                 )
-    return tuple(strings), tuple(fields), tuple(origins), tuple(indexes)
+    return (
+        tuple(strings),
+        tuple(fields),
+        tuple(origins),
+        tuple(indexes),
+        frozenset(list_origins),
+    )
 
 
 def _one_step(step: dict[str, object]) -> Step | None:
@@ -300,14 +314,14 @@ def _one_step(step: dict[str, object]) -> Step | None:
     args = step.get("args", {})
     if not isinstance(args, dict):
         return None
-    arguments, fields, origins, indexes = _strings(args, omit_steps=True)
+    arguments, fields, origins, indexes, list_origins = _strings(args, omit_steps=True)
     tool = _camel_to_snake(tool.strip()).lower()
     tool = _CANONICAL_TOOL_NAMES.get(tool, tool)
     raw_result = step.get("result")
     result_text = raw_result if isinstance(raw_result, str) else ""
     result_fields: tuple[tuple[str, str], ...] = ()
     if _family_name(tool) == "db_query":
-        _, result_fields, _, _ = _strings(raw_result)
+        _, result_fields, _, _, _ = _strings(raw_result)
     return Step(
         tool,
         arguments,
@@ -316,6 +330,7 @@ def _one_step(step: dict[str, object]) -> Step | None:
         result_text,
         origins,
         indexes,
+        list_origins,
     )
 
 

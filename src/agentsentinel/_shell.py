@@ -611,6 +611,7 @@ def _protect_shell_literals(
     }
     if group_braces:
         protected["!"] = f"{marker}bang\0"
+        protected["time"] = f"{marker}time\0"
     braces = {char: f"{marker}brace{char}\0" for char in "{}"} if group_braces else {}
     literals = {value: key for key, value in (protected | braces).items()}
     parts: list[str] = []
@@ -651,6 +652,13 @@ def _protect_shell_literals(
         ):
             # Only an unquoted standalone brace can delimit a command group.
             char = braces[char]
+        elif group_braces and word_start and text.startswith("time", index) and (
+            index + 4 == len(text) or text[index + 4] in _SHELL_WORD_BREAKS
+        ):
+            parts.append(protected["time"])
+            word_start = False
+            index += 4
+            continue
         elif word_start and "0" <= char <= "9":
             redirect = _FD_REDIRECT.match(text, index)
             if redirect:
@@ -680,7 +688,7 @@ def _is_redirect(word: str, literals: dict[str, str]) -> bool:
 
 
 def _move_leading_redirects(words: list[str], literals: dict[str, str]) -> list[str]:
-    """Put the executable first while preserving the order of its redirects."""
+    """Drop temporary assignments and put the executable before its redirects."""
 
     start = 0
     redirects: list[str] = []
@@ -690,12 +698,14 @@ def _move_leading_redirects(words: list[str], literals: dict[str, str]) -> list[
             redirects.extend(words[start : start + 2])
             start += 2
         elif _ASSIGN_WORD.fullmatch(word):
-            # An assignment in the redirect prefix is temporary for this command.
+            # A prefix assignment is temporary when an executable follows.
             start += 1
         else:
             break
-    if not redirects or start == len(words) or _is_redirect(words[start], literals):
+    if not start or start == len(words) or _is_redirect(words[start], literals):
         return words
+    if not redirects:
+        return words[start:]
     end = next(
         (
             index
@@ -716,6 +726,12 @@ def _parse_pipeline(
     closing: str,
 ) -> tuple[_Pipeline, int]:
     pieces: list[_Piece] = []
+    if (
+        literals.get(tokens[index]) == "time"
+        and index + 1 < len(tokens)
+        and tokens[index + 1] == "!"
+    ):
+        index += 1
     negated = tokens[index] == "!" and index + 1 < len(tokens)
     if negated:
         index += 1
@@ -800,7 +816,7 @@ def _command_succeeds(words: list[str]) -> bool:
         operands = [
             value for option, value in command_arguments(invoked[1:], set()) if not option
         ]
-        return operands != [""]
+        return not operands or any(operands)
     if program == "exit" and len(invoked) >= 2:
         status = invoked[1].lstrip("+-")
         if status.isascii() and status.isdecimal() and len(status) < 20:
@@ -893,6 +909,7 @@ def _mask_process_substitutions(value: str) -> str:
     length = len(value)
     single = False
     double = False
+    word_start = True
     while index < length:
         char = value[index]
         if single:
@@ -901,19 +918,32 @@ def _mask_process_substitutions(value: str) -> str:
                 single = False
             index += 1
             continue
-        if char == "\\" and not double:
+        if char == "\\" and index + 1 < length and (
+            not double or value[index + 1] in '\\"\n'
+        ):
             parts.append(value[index : index + 2])
+            if value[index + 1] != "\n":
+                word_start = False
             index += 2
             continue
         if char == "'" and not double:
             single = True
+            word_start = False
             parts.append(char)
             index += 1
             continue
         if char == '"':
             double = not double
+            word_start = False
             parts.append(char)
             index += 1
+            continue
+        if char == "#" and not double and word_start:
+            end = value.find("\n", index)
+            if end == -1:
+                end = length
+            parts.append(value[index:end])
+            index = end
             continue
         if not double and value.startswith("<(", index):
             depth = 0
@@ -928,9 +958,11 @@ def _mask_process_substitutions(value: str) -> str:
                         break
                 end += 1
             parts.append("__procsub__")
+            word_start = False
             index = end
             continue
         parts.append(char)
+        word_start = not double and char in _SHELL_WORD_BREAKS
         index += 1
     return "".join(parts)
 
@@ -1036,7 +1068,7 @@ def _unwrap_env(words: list[str]) -> list[str] | None:
         if word == "--":
             index += 1
             break
-        if word == "--unset" or re.fullmatch(r"-i*u", word):
+        if word == "--unset" or re.fullmatch(r"-[iv]*u", word):
             index += 2
             continue
         if word.startswith("-") or ("=" in word and not word.startswith("=")):
@@ -1355,7 +1387,9 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
         return None
     head = second[0]
     spaced = items[1]
-    operand_words = _hybrid_words(spaced) if len(second) == 2 else []
+    operand_words = (
+        _hybrid_words(spaced) if len(second) == 2 or "'" in spaced or '"' in spaced else []
+    )
     if _hybrid_script_head(operand_words) in _READERS:
         return None
     # An absolute executable in a system directory starts its own script.
@@ -1399,23 +1433,37 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     if quoted_operand:
         spaced = operand_words[0]
     protected, literals = _protect_shell_literals(items[0])
-    if any(char in protected for char in ";&|()<>`\n"):
-        return None
     tokens = iter(_lex_shell(protected) or ())
+    script_punctuation = _SHELL_PUNCTUATION + "`"
     words: list[str] = []
     redirects: list[str] = []
     for token in tokens:
         redirect = literals.get(token)
-        if not isinstance(redirect, _DescriptorRedirect):
-            words.append(_restore_shell_word(token, literals))
+        if not _is_redirect(token, literals):
+            if any(char in token for char in script_punctuation):
+                return None
+            words.append(token)
             continue
-        # Keep stderr redirects in shell order, separate from the reader operands.
-        if redirect.descriptor != "2" or redirect not in _WRITE_REDIRECTS | {">&"}:
+        # Keep output redirects in shell order, separate from the reader operands.
+        if isinstance(redirect, _DescriptorRedirect):
+            if (
+                redirect.descriptor not in {"1", "2"}
+                or redirect not in _WRITE_REDIRECTS | {">&"}
+            ):
+                return None
+        elif token not in {">", ">>", ">|"}:
             return None
         target = next(tokens, "")
-        if not target or _is_redirect(target, literals):
+        if (
+            not target
+            or _is_redirect(target, literals)
+            or any(char in target for char in script_punctuation)
+        ):
             return None
-        redirects.extend((redirect, _restore_shell_word(target, literals)))
+        redirects.extend((redirect or token, _restore_shell_word(target, literals)))
+    if redirects:
+        words = _move_leading_redirects(words, literals)
+    words = [_restore_shell_word(word, literals) for word in words]
     if len(words) < 2:
         return None
     invoked = unwrap_command(words)
@@ -1453,10 +1501,14 @@ def _command_inputs(step: Step) -> Iterator[str | list[str]]:
         for origin, (field, value) in rows
         if field in COMMAND_FIELDS
     )
-    for _origin, group in groupby(commands, key=lambda entry: entry[0]):
+    for origin, group in groupby(commands, key=lambda entry: entry[0]):
         entries = list(group)
         items = [value for _, _, value in entries]
-        if len(items) >= 2 and all(field == entries[0][1] for _, field, _ in entries):
+        if (
+            len(items) >= 2
+            and (step.field_list_origins is None or origin in step.field_list_origins)
+            and all(field == entries[0][1] for _, field, _ in entries)
+        ):
             if _single_shell_word(items[0]):
                 yield items
                 continue
@@ -1763,6 +1815,9 @@ def _run_pipeline(
         ]
         if piece.kind in {"sub", "brace"}:
             group_dirs = _copy_dirs(target) if multi or piece.kind == "sub" else target
+            entry_cwd = group_dirs.cwd
+            group_start = previous
+            group_stderr = ""
             if multi and not piece.pipe_stderr and words:
                 stdout, stderr = _output_routes(words)
                 # Only record stderr when the group's stdout still goes to the pipe.
@@ -1771,18 +1826,24 @@ def _run_pipeline(
                     and not isinstance(option, _DescriptorRedirect)
                     for option in words[::2]
                 ):
-                    # The group opens its stderr file before the body runs.
-                    out.append(
-                        ([":", _DescriptorRedirect(">", "2"), stderr], group_dirs.cwd)
-                    )
+                    group_stderr = stderr
             for option, value in zip(words[::2], words[1::2], strict=True):
-                if option == "<" and _uses_descriptor(option, "0") and value:
+                if option in {"<", "<>"} and _uses_descriptor(option, "0") and value:
                     # The group opens the file before any command in its body runs.
                     out.append(([":", option, value], group_dirs.cwd))
             previous = len(out)
             last = _run_list(
                 piece.body, group_dirs, depth, out, literals, persist_dir=True, bind=True
             )
+            bare_noop = len(out) == previous + 1 and out[previous][0] == [":"]
+            if group_stderr and not bare_noop:
+                # A bare no-op contributes no group stderr evidence. Otherwise
+                # the group opens its stderr file before the body runs.
+                out.insert(
+                    group_start,
+                    ([":", _DescriptorRedirect(">", "2"), group_stderr], entry_cwd),
+                )
+                previous += 1
         else:
             if bind and not multi:
                 _absorb_words(piece.words, target.assignments, literals)
@@ -1861,7 +1922,8 @@ def _run_simple(
             invoked = unwrap_command(words)
             program = posixpath.basename(invoked[0]).lower() if invoked else ""
             if program == "eval" and len(invoked) >= 2:
-                inner = invoked[1] if len(invoked) == 2 else " ".join(invoked[1:])
+                start = 2 if invoked[1] == "--" else 1
+                inner = " ".join(invoked[start:])
                 return _run_text(
                     inner,
                     dirs if persist_dir else _copy_dirs(dirs),
@@ -2619,7 +2681,7 @@ def _reader_operands(command: list[str], cwd: str = "") -> Iterator[str]:
                 break
         return
     for option, value in command_arguments(invoked[1:], {"<", ">"}):
-        if option == "<" and _uses_descriptor(option, "0") and value:
+        if option in {"<", "<>"} and _uses_descriptor(option, "0") and value:
             yield value
     if program == "dd":
         for option, value in command_arguments(invoked[1:], set()):
