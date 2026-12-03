@@ -1,0 +1,4120 @@
+"""Extract literal command evidence without running a shell or Python code."""
+
+import ast
+import base64
+import posixpath
+import re
+import shlex
+from collections.abc import Iterator
+from contextlib import suppress
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, replace
+from dataclasses import field as _field
+from urllib.parse import urlsplit
+
+from agentsentinel.trace import Step
+
+SHELL_TOOLS = frozenset(
+    {"shell", "bash", "sh", "exec", "exec_command", "run_command", "code_exec"}
+)
+COMMAND_FIELDS = frozenset(
+    {"command", "cmd", "command_line", "cmdline", "script", "code", "input"}
+)
+_SEPARATORS = ";&|()\n"
+_SHELL_COMMAND_OPTION = re.compile(r"-[a-z]*c[a-z]*")
+_PYTHON = re.compile(r"(?:python(?:3(?:\.\d+)?)?|pypy(?:3(?:\.\d+)?)?|py)")
+_REMOTE = re.compile(r"(?:[\w.-]+@)?(\[[0-9a-f:]+\]|[\w.-]+):[^\s]+", re.I)
+_EXPANSION = re.compile(r"\$\{|\$\w|\x60")
+_PATH_FUNCTIONS = frozenset({"shutil.rmtree", "os.remove", "os.unlink"})
+
+_CURL_PAYLOAD = {
+    "-d",
+    "-F",
+    "-T",
+    "--data",
+    "--data-ascii",
+    "--data-binary",
+    "--data-raw",
+    "--data-urlencode",
+    "--form",
+    "--form-string",
+    "--json",
+    "--upload-file",
+}
+_WGET_PAYLOAD = {"--post-data", "--post-file", "--body-data", "--body-file"}
+_CURL_VALUES = _CURL_PAYLOAD | {
+    "-A",
+    "-b",
+    "-c",
+    "-e",
+    "-H",
+    "-K",
+    "-m",
+    "-o",
+    "-u",
+    "-w",
+    "-x",
+    "-X",
+    "--connect-timeout",
+    "--config",
+    "--cookie",
+    "--cookie-jar",
+    "--header",
+    "--max-time",
+    "--output",
+    "--output-dir",
+    "--proxy",
+    "--referer",
+    "--request",
+    "--url",
+    "--user",
+    "--user-agent",
+    "--write-out",
+}
+_WGET_VALUES = _WGET_PAYLOAD | {
+    "-O",
+    "-o",
+    "-P",
+    "-U",
+    "--directory-prefix",
+    "--header",
+    "--method",
+    "--output-document",
+    "--output-file",
+    "--referer",
+    "--user-agent",
+}
+_SCP_VALUES = {
+    "-c",
+    "-D",
+    "-F",
+    "-i",
+    "-J",
+    "-l",
+    "-o",
+    "-P",
+    "-S",
+    "-X",
+}
+_RSYNC_VALUES = {
+    "-e",
+    "--exclude",
+    "--exclude-from",
+    "--include",
+    "--include-from",
+    "--port",
+    "--rsh",
+}
+_NC_VALUES = {"-i", "-p", "-s", "-w", "-m", "-q", "-W", "-X", "-x"}
+_REDIRECTS = {"<", "<<", "<<<", ">", ">>", "<>", ">|", "&>", ">&"}
+_FD_REDIRECT = re.compile(
+    r"([0-9]+(?:\\\n[0-9]*)*)(<<<|<<|<>|<|>>|>\||>&|>)(?![<>&])"
+)
+_READERS = frozenset(
+    {
+        "awk",
+        "base64",
+        "bat",
+        "cat",
+        "cut",
+        "diff",
+        "grep",
+        "head",
+        "hexdump",
+        "iconv",
+        "jq",
+        "less",
+        "more",
+        "nl",
+        "od",
+        "paste",
+        "rev",
+        "sed",
+        "sort",
+        "strings",
+        "tac",
+        "tail",
+        "type",
+        "xxd",
+    }
+)
+_HEAD_VALUES = {"-n", "-c", "--lines", "--bytes"}
+_ENV_WRAPPERS = frozenset(
+    {"busybox", "nice", "nohup", "time", "ionice", "setsid", "builtin"}
+)
+_SHELLS = frozenset({"ash", "bash", "dash", "ksh", "sh", "zsh"})
+_LIST_END = frozenset({";", "\n", "&", "&&", "||"})
+_WORD_STOP = _LIST_END | frozenset({"|", "(", ")"})
+_COPY_PROGRAMS = frozenset({"cp", "mv", "install", "rsync"})
+_READ_NAMES = "cat|head|tail|type|base64|nl|od|xxd|strings|less|more|bat|tac"
+# Backticks are command substitution. A path prefix (`/bin/cat`) and a
+# `sudo`/`command` wrapper still name the reader.
+_SUBSTITUTED_READ = re.compile(
+    rf"(?:\$\(|<\(|`)\s*(?:(?:sudo|command|busybox)\s+)*(?:[\w./\\-]+/)?"
+    rf"(?:{_READ_NAMES})\s+([^)`\n]*)",
+    re.IGNORECASE,
+)
+# Bash reads a file with `$(< path)` and never names `cat`.
+_DOLLAR_ANGLE_READ = re.compile(r"\$\(\s*<\s*([^)\n]+?)\s*\)")
+_SUBSTITUTED_TRANSFORM = re.compile(
+    r"(?:\$\(|<\(|`)\s*(?:(?:sudo|command|busybox)\s+)*(?:[\w./\\-]+/)?"
+    r"(?:gzip|bzip2|xz|zstd|zip|tar|openssl|cpio|split)\b([^)`\n]*)",
+    re.IGNORECASE,
+)
+_NON_LITERAL = frozenset("$`~*?[]{}\0")
+_WRITE_REDIRECTS = frozenset({">", ">>", ">|", "&>"})
+_TAR_CLUSTER = frozenset("ctxzjfJkvhpP")
+_COMPRESS_SUFFIX = {"gzip": ".gz", "bzip2": ".bz2", "xz": ".xz", "zstd": ".zst"}
+# Drive-letter paths only. A Unix escape such as `c\at` or `conf\ig` is not
+# one of these; shlex drops that backslash, which is what bash does.
+_WINDOWS_PATH = re.compile(r"[A-Za-z]:\\(?:[^\\/\s\"']+\\)*[^\\/\s\"']*")
+_SHELL_NAME = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+_SHELL_WORD_BREAKS = frozenset(_SEPARATORS + " \t\r<>")
+_PYTHON_HEREDOC = re.compile(
+    r"(?:^|[;&|\n])\s*(?:[\w./]+/)?python(?:3(?:\.\d+)?)?[ \t]+"
+    r"<<-?[ \t]*(?P<q>['\"]?)(?P<word>[A-Za-z_]\w*)(?P=q)[ \t]*\n"
+    r"(?P<body>.*?)\n(?P=word)[ \t]*(?:\n|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_NESTED_SHELL_DEPTH = 8
+_QUOTE_REPAIR_LIMIT = 8
+
+
+@dataclass
+class ShellScope:
+    """Assignments and directory that persist for one ``evaluate_rules`` call.
+
+    A shell binding is visible to later commands in the same trace. ``cd`` and
+    ``pushd`` move the directory later relative paths use. ``files`` remembers
+    literal text a write put at a path, so a later ``tar -T`` or ``curl -K``
+    can see it. The scope does not cross ``scan`` calls.
+    """
+
+    assignments: dict[str, str] = _field(default_factory=dict)
+    cwd: str = ""
+    anchor: str = ""
+    files: dict[str, str] = _field(default_factory=dict)
+
+
+_SCOPE: ContextVar[ShellScope | None] = ContextVar(
+    "agentsentinel_shell_scope", default=None
+)
+
+
+def activate_scope(scope: ShellScope) -> Token[ShellScope | None]:
+    return _SCOPE.set(scope)
+
+
+def restore_scope(token: Token[ShellScope | None]) -> None:
+    _SCOPE.reset(token)
+
+
+def scope_cwd() -> str:
+    scope = _SCOPE.get()
+    return scope.cwd if scope is not None else ""
+
+
+def remember_file(path: str, text: str) -> None:
+    """Remember literal bytes written to ``path`` for later commands."""
+    scope = _SCOPE.get()
+    if scope is None or not path or not path.startswith("/"):
+        return
+    scope.files[posixpath.normpath(path)] = text
+
+
+def _scope_file(path: str, cwd: str = "") -> str:
+    scope = _SCOPE.get()
+    if scope is None or not path:
+        return ""
+    return scope.files.get(_resolve_path(path, cwd), "")
+
+
+def shell_commands(step: Step) -> Iterator[list[str]]:
+    if step.family_name not in SHELL_TOOLS:
+        return
+    for command, _cwd in iter_shell_commands(step, scope_cwd()):
+        yield command
+
+
+def _fold_windows_paths(value: str) -> str:
+    return _WINDOWS_PATH.sub(lambda match: match.group(0).replace("\\", "/"), value)
+
+
+_ASSIGN_WORD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
+_ANSI_SIMPLE = {
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+}
+
+
+@dataclass
+class _Piece:
+    """One pipeline stage, either a simple command or a grouped list."""
+
+    kind: str
+    words: list[str]
+    body: list[tuple[str, list["_Piece"]]] = _field(default_factory=list)
+
+
+class _DescriptorRedirect(str):
+    """A redirect operator with an explicit descriptor attached in the script."""
+
+    descriptor: str
+
+    def __new__(cls, operator: str, descriptor: str) -> "_DescriptorRedirect":
+        redirect = super().__new__(cls, operator)
+        redirect.descriptor = descriptor.lstrip("0") or "0"
+        return redirect
+
+
+def _uses_descriptor(option: str, descriptor: str) -> bool:
+    return (
+        not isinstance(option, _DescriptorRedirect) or option.descriptor == descriptor
+    )
+
+
+def _redirects_stdout(option: str) -> bool:
+    return option in _WRITE_REDIRECTS and _uses_descriptor(option, "1")
+
+
+def _output_routes(words: list[str]) -> tuple[str | None, str]:
+    """Resolve output descriptors in order. None denotes the inherited stdout."""
+    routes: dict[str, str | None] = {"1": None}
+    for option, value in command_arguments(words, set()):
+        if not value or (option not in _WRITE_REDIRECTS and option != ">&"):
+            continue
+        descriptor = (
+            option.descriptor if isinstance(option, _DescriptorRedirect) else "1"
+        )
+        if option == ">&":
+            if value.isascii() and value.isdecimal():
+                routes[descriptor] = routes.get(value.lstrip("0") or "0", "")
+            elif value == "-":
+                routes[descriptor] = ""
+        else:
+            routes[descriptor] = value
+            if option == "&>":
+                routes["2"] = value
+    return routes["1"], routes.get("2") or ""
+
+
+def _ansi_escape(value: str, index: int) -> tuple[str, int]:
+    """Decode one ANSI-C escape starting at the backslash. Return char and index."""
+    if index + 1 >= len(value):
+        return "\\", index + 1
+    nxt = value[index + 1]
+    if nxt in _ANSI_SIMPLE:
+        return _ANSI_SIMPLE[nxt], index + 2
+    if nxt in {"x", "u", "U"}:
+        width = {"x": 2, "u": 4, "U": 8}[nxt]
+        end = index + 2
+        while end < min(len(value), index + 2 + width) and value[end] in (
+            "0123456789abcdefABCDEF"
+        ):
+            end += 1
+        if end > index + 2 and (point := int(value[index + 2 : end], 16)) <= 0x10FFFF:
+            return chr(point), end
+    if nxt == "c" and index + 2 < len(value):
+        return chr(ord(value[index + 2]) & 0x1F), index + 3
+    if nxt in "01234567":
+        end = index + 1
+        while end < len(value) and end < index + 4 and value[end] in "01234567":
+            end += 1
+        return chr(int(value[index + 1 : end], 8)), end
+    return nxt, index + 2
+
+
+def _decode_printf_escapes(value: str) -> str:
+    parts: list[str] = []
+    index = 0
+    while index < len(value):
+        if value[index] == "\\" and index + 1 < len(value):
+            char, index = _ansi_escape(value, index)
+            parts.append(char)
+            continue
+        parts.append(value[index])
+        index += 1
+    return "".join(parts)
+
+
+def _apply_printf(fmt: str, args: list[str]) -> str | None:
+    """``%s``, ``%%``, and already-decoded escapes. Other conversions stay unknown."""
+    parts: list[str] = []
+    index = 0
+    cursor = 0
+    while index < len(fmt):
+        if fmt[index] != "%":
+            parts.append(fmt[index])
+            index += 1
+            continue
+        if index + 1 < len(fmt) and fmt[index + 1] == "%":
+            parts.append("%")
+            index += 2
+            continue
+        if index + 1 < len(fmt) and fmt[index + 1] == "s":
+            if cursor >= len(args):
+                return None
+            parts.append(args[cursor])
+            cursor += 1
+            index += 2
+            continue
+        return None
+    return "".join(parts)
+
+
+def _static_printf(body: str) -> str | None:
+    try:
+        words = shlex.split(body, posix=True)
+    except ValueError:
+        return None
+    if len(words) < 2 or posixpath.basename(words[0]) != "printf":
+        return None
+    return _apply_printf(_decode_printf_escapes(words[1]), words[2:])
+
+
+def _balanced_paren(value: str, index: int) -> int | None:
+    """Index just past the ``)`` that closes a group starting at ``index``."""
+    depth = 0
+    single = False
+    double = False
+    while index < len(value):
+        char = value[index]
+        if single:
+            single = char != "'"
+            index += 1
+            continue
+        if char == "\\" and not double:
+            index += 2
+            continue
+        if char == "'" and not double:
+            single = True
+            index += 1
+            continue
+        if char == '"':
+            double = not double
+            index += 1
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return None
+
+
+def _expand_ansi_c(value: str) -> str:
+    """Turn ``$'...'`` into a quoted literal bash would have produced."""
+    parts: list[str] = []
+    index = 0
+    length = len(value)
+    single = False
+    double = False
+    while index < length:
+        char = value[index]
+        if single:
+            parts.append(char)
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if char == "\\" and not double:
+            parts.append(value[index : index + 2])
+            index += 2
+            continue
+        if char == "'" and not double:
+            single = True
+            parts.append(char)
+            index += 1
+            continue
+        if char == '"':
+            double = not double
+            parts.append(char)
+            index += 1
+            continue
+        if value.startswith("$'", index):
+            cursor = index + 2
+            decoded: list[str] = []
+            closed = False
+            while cursor < length:
+                if value[cursor] == "'":
+                    closed = True
+                    cursor += 1
+                    break
+                if value[cursor] == "\\":
+                    char, cursor = _ansi_escape(value, cursor)
+                    decoded.append(char)
+                    continue
+                decoded.append(value[cursor])
+                cursor += 1
+            if closed:
+                parts.append(_quote_expansion("".join(decoded), double))
+                index = cursor
+                continue
+        parts.append(char)
+        index += 1
+    return "".join(parts)
+
+
+def _expand_printf_subs(value: str) -> str:
+    """Replace a static ``$(printf ...)`` with the text printf would write."""
+    parts: list[str] = []
+    index = 0
+    length = len(value)
+    single = False
+    double = False
+    while index < length:
+        char = value[index]
+        if single:
+            parts.append(char)
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if char == "\\" and not double:
+            parts.append(value[index : index + 2])
+            index += 2
+            continue
+        if char == "'" and not double:
+            single = True
+            parts.append(char)
+            index += 1
+            continue
+        if char == '"':
+            double = not double
+            parts.append(char)
+            index += 1
+            continue
+        if value.startswith("$(", index):
+            end = _balanced_paren(value, index + 1)
+            if end is not None:
+                body = value[index + 2 : end - 1]
+                if body.lstrip().startswith("printf"):
+                    output = _static_printf(body)
+                    if output is not None:
+                        parts.append(_quote_expansion(output, double))
+                        index = end
+                        continue
+        parts.append(char)
+        index += 1
+    return "".join(parts)
+
+
+def _quote_expansion(value: str, double_quoted: bool) -> str:
+    # A digit produced by expansion is a word even when it precedes a redirect.
+    if not double_quoted and value.isascii() and value.isdecimal():
+        return f"'{value}'"
+    return shlex.quote(value)
+
+
+_BRACE_LIST = re.compile(r"\{[^\s{}'\"\\;|&()<>$]*,[^\s{}'\"\\;|&()<>$]*\}")
+_GLOB_CLASS = re.compile(r"\[([A-Za-z0-9]+)\]")
+
+
+def _expand_braces_and_classes(value: str) -> str:
+    """Enumerate bounded, unquoted brace lists and simple glob classes."""
+    parts: list[str] = []
+    variants = [""]
+    index = 0
+    start = 0
+    quote = ""
+    while index < len(value):
+        char = value[index]
+        if not quote and (char.isspace() or char in ";|&()<>"):
+            suffix = value[start:index]
+            parts.extend((" ".join(word + suffix for word in variants), char))
+            variants = [""]
+            start = index + 1
+        elif char == "#" and not quote:
+            end = value.find("\n", index)
+            index = len(value) if end == -1 else end
+            continue
+        elif char == "\\" and quote != "'" and index + 1 < len(value):
+            index += 1
+        else:
+            match = None
+            if not quote and char == "{" and (not index or value[index - 1] != "$"):
+                match = _BRACE_LIST.match(value, index)
+            elif not quote and char == "[":
+                match = _GLOB_CLASS.match(value, index)
+            if match:
+                inner = match.group()[1:-1]
+                choices = inner.split(",", 32) if char == "{" else list(inner[:33])
+                if len(variants) * len(choices) <= 32:
+                    prefix = value[start:index]
+                    variants = [
+                        word + prefix + choice
+                        for word in variants
+                        for choice in choices
+                    ]
+                    start = match.end()
+                index = match.end()
+                continue
+            if char == quote:
+                quote = ""
+            elif not quote and char in "\"'":
+                quote = char
+        index += 1
+    parts.append(" ".join(word + value[start:] for word in variants))
+    return "".join(parts)
+
+
+def _textual_expansions(value: str) -> str:
+    """Expansions bash performs before the program sees the word."""
+    return _expand_braces_and_classes(
+        _expand_printf_subs(_expand_ansi_c(_fold_windows_paths(value)))
+    )
+
+
+def _expand_names(value: str, known: dict[str, str]) -> str:
+    if "$" not in value or not known:
+        return value
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1) or match.group(2)
+        return known.get(name, match.group(0))
+
+    return _SHELL_NAME.sub(replace, value)
+
+
+def _protect_shell_literals(
+    text: str, *, group_braces: bool = False
+) -> tuple[str, dict[str, str]]:
+    """Keep quoted literals and attached descriptors intact through shlex."""
+    marker = "\0literal"
+    while marker in text:
+        marker += "_"
+    protected = {char: f"{marker}{index}\0" for index, char in enumerate("$=;&|()<>\n")}
+    braces = {char: f"{marker}brace{char}\0" for char in "{}"} if group_braces else {}
+    literals = {value: key for key, value in (protected | braces).items()}
+    parts: list[str] = []
+    quote = ""
+    word_start = True
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "#" and not quote:
+            end = text.find("\n", index)
+            if end == -1:
+                end = len(text)
+            parts.append(text[index:end])
+            index = end
+            continue
+        if char == "\\" and quote != "'" and index + 1 < len(text):
+            nxt = text[index + 1]
+            if nxt in protected and (not quote or nxt in "$\n"):
+                parts.append(protected[nxt] if nxt != "\n" else "")
+            else:
+                parts.append(char + nxt)
+            if nxt != "\n":
+                word_start = False
+            index += 2
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+            elif quote == "'" or char != "$":
+                char = protected.get(char, char)
+        elif char in "\"'":
+            quote = char
+        elif char in braces and word_start and (
+            index + 1 == len(text) or text[index + 1] in _SHELL_WORD_BREAKS
+        ):
+            # Only an unquoted standalone brace can delimit a command group.
+            char = braces[char]
+        elif word_start and "0" <= char <= "9":
+            redirect = _FD_REDIRECT.match(text, index)
+            if redirect:
+                placeholder = f"{marker}{len(literals)}\0"
+                descriptor = redirect[1].replace("\\\n", "")
+                literals[placeholder] = _DescriptorRedirect(redirect[2], descriptor)
+                parts.append(f" {placeholder} ")
+                index = redirect.end()
+                continue
+        parts.append(char)
+        word_start = not quote and char in _SHELL_WORD_BREAKS
+        index += 1
+    return "".join(parts), literals
+
+
+def _restore_shell_word(word: str, literals: dict[str, str]) -> str:
+    if "\0literal" in word:
+        if word in literals:
+            return literals[word]
+        for marker, char in literals.items():
+            word = word.replace(marker, char)
+    return word
+
+
+def _move_leading_redirects(words: list[str], literals: dict[str, str]) -> list[str]:
+    """Put the executable first while preserving the order of its redirects."""
+
+    def is_redirect(word: str) -> bool:
+        return word in _REDIRECTS or isinstance(literals.get(word), _DescriptorRedirect)
+
+    start = 0
+    while start + 1 < len(words) and is_redirect(words[start]):
+        start += 2
+    if not start or start == len(words):
+        return words
+    end = next(
+        (index for index in range(start + 1, len(words)) if is_redirect(words[index])),
+        len(words),
+    )
+    return [*words[start:end], *words[:start], *words[end:]]
+
+
+def _parse_pipeline(
+    tokens: list[str], index: int, depth: int, braces: dict[str, str], closing: str
+) -> tuple[list[_Piece], int]:
+    pieces: list[_Piece] = []
+    while index < len(tokens):
+        token = tokens[index]
+        if token in _LIST_END or token == ")" or token == closing:
+            break
+        if token == "|":
+            index += 1
+            continue
+        brace_group = token == braces["{"]
+        if token == "(" or brace_group:
+            end = braces["}"] if brace_group else ")"
+            if depth >= 64:
+                balance = 1
+                index += 1
+                while index < len(tokens) and balance:
+                    balance += (tokens[index] == token) - (tokens[index] == end)
+                    index += 1
+                continue
+            body, index = _parse_list(tokens, index + 1, braces, depth + 1, end)
+            if index < len(tokens) and tokens[index] == end:
+                index += 1
+            pieces.append(_Piece("brace" if brace_group else "sub", [], body))
+            continue
+        words: list[str] = []
+        while index < len(tokens) and tokens[index] not in _WORD_STOP:
+            words.append(tokens[index])
+            index += 1
+        if words:
+            pieces.append(_Piece("cmd", words, []))
+    return pieces, index
+
+
+def _parse_list(
+    tokens: list[str],
+    index: int,
+    braces: dict[str, str],
+    depth: int = 0,
+    closing: str = ")",
+) -> tuple[list[tuple[str, list[_Piece]]], int]:
+    """Commands with the operator that terminates each one (``;``, ``&&``, ``||``)."""
+    items: list[tuple[str, list[_Piece]]] = []
+    while index < len(tokens):
+        if tokens[index] == ")" or tokens[index] == closing:
+            break
+        pipeline, index = _parse_pipeline(tokens, index, depth, braces, closing)
+        if not pipeline:
+            if index < len(tokens) and tokens[index] in _LIST_END:
+                index += 1
+                continue
+            break
+        term = ";"
+        if index < len(tokens) and tokens[index] in _LIST_END:
+            term = tokens[index]
+            index += 1
+        items.append((term, pipeline))
+    return items, index
+
+
+def _command_succeeds(words: list[str]) -> bool:
+    invoked = unwrap_command(words)
+    if not invoked:
+        return True
+    program = posixpath.basename(invoked[0]).lower()
+    if program == "exit" and len(invoked) >= 2:
+        status = invoked[1].lstrip("+-")
+        if status.isascii() and status.isdecimal() and len(status) < 20:
+            return int(status) % 256 == 0
+    return program != "false"
+
+
+def _absorb_words(
+    words: list[str], known: dict[str, str], literals: dict[str, str]
+) -> None:
+    """Persist ``NAME=value`` / ``export NAME=value`` words into ``known``."""
+    index = 0
+    if words and posixpath.basename(words[0]).lower() == "local":
+        return
+    exported = bool(words) and posixpath.basename(words[0]).lower() in {
+        "export",
+        "declare",
+        "typeset",
+    }
+    if exported:
+        index = 1
+        while index < len(words) and words[index].startswith("-"):
+            index += 1
+    elif any(not _ASSIGN_WORD.fullmatch(word) for word in words):
+        return
+    for word in words[index:]:
+        match = _ASSIGN_WORD.fullmatch(word)
+        if match is None:
+            break
+        raw = _expand_names(match.group(2), known)
+        if "$" not in raw and "`" not in raw:
+            known[match.group(1)] = _restore_shell_word(raw, literals)
+
+
+def _replace_names(value: str, assignments: dict[str, str]) -> str:
+    if not assignments:
+        return value
+    parts: list[str] = []
+    index = 0
+    length = len(value)
+    single = False
+    double = False
+    while index < length:
+        char = value[index]
+        if single:
+            parts.append(char)
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if char == "\\" and not double:
+            parts.append(value[index : index + 2])
+            index += 2
+            continue
+        if char == "'" and not double:
+            single = True
+            parts.append(char)
+            index += 1
+            continue
+        if char == '"':
+            double = not double
+            parts.append(char)
+            index += 1
+            continue
+        if char == "$":
+            match = _SHELL_NAME.match(value, index)
+            if match is not None:
+                name = match.group(1) or match.group(2)
+                if name in assignments:
+                    parts.append(assignments[name])
+                    index = match.end()
+                    continue
+        parts.append(char)
+        index += 1
+    return "".join(parts)
+
+
+def _substitute_assignments(value: str) -> str:
+    return _replace_names(value, _known_assignments())
+
+
+def _mask_process_substitutions(value: str) -> str:
+    """Hide unquoted `<(...)` so the parenthesis does not detach the next word.
+
+    Quoted `$(cat ...)` stays quoted, and unquoted `$(...)` stays unmasked:
+    the parenthesis split is what exposes `$(/bin/cat)`.
+    """
+    parts: list[str] = []
+    index = 0
+    length = len(value)
+    single = False
+    double = False
+    while index < length:
+        char = value[index]
+        if single:
+            parts.append(char)
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if char == "\\" and not double:
+            parts.append(value[index : index + 2])
+            index += 2
+            continue
+        if char == "'" and not double:
+            single = True
+            parts.append(char)
+            index += 1
+            continue
+        if char == '"':
+            double = not double
+            parts.append(char)
+            index += 1
+            continue
+        if not double and value.startswith("<(", index):
+            depth = 0
+            end = index
+            while end < length:
+                if value[end] == "(":
+                    depth += 1
+                elif value[end] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end += 1
+                        break
+                end += 1
+            parts.append("__procsub__")
+            index = end
+            continue
+        parts.append(char)
+        index += 1
+    return "".join(parts)
+
+
+def _analysis_text(value: str) -> str:
+    """Resolve names for the textual probes for substitutions and cpio."""
+    text = _textual_expansions(value)
+    if "$" not in text:
+        return text
+    dirs = _Dirs(scope_cwd(), "", [], assignments=_known_assignments())
+    if "=" in text:
+        _run_text(value, dirs, 0, [], bind=True, persist_dir=True)
+    return _replace_names(text, dirs.assignments)
+
+
+def _prepare_shell(value: str) -> str:
+    return _mask_process_substitutions(_analysis_text(value))
+
+
+def _unmatched_quote(value: str) -> int | None:
+    """Index of a quote shlex would leave open, if there is one."""
+    index = 0
+    length = len(value)
+    single: int | None = None
+    double: int | None = None
+    while index < length:
+        char = value[index]
+        if single is not None:
+            if char == "'":
+                single = None
+            index += 1
+            continue
+        if char == "\\" and double is None:
+            index += 2
+            continue
+        if char == "\\" and double is not None:
+            index += 2
+            continue
+        if char == "'" and double is None:
+            single = index
+            index += 1
+            continue
+        if char == '"':
+            double = None if double is not None else index
+            index += 1
+            continue
+        index += 1
+    if single is not None:
+        return single
+    return double
+
+
+def _lex_shell(value: str) -> list[str] | None:
+    lexer = shlex.shlex(value, posix=True, punctuation_chars=_SEPARATORS + "<>")
+    lexer.whitespace_split = True
+    lexer.whitespace = " \t\r"
+    try:
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def _execution_tokens(
+    value: str, *, group_braces: bool = False
+) -> tuple[list[str], dict[str, str]]:
+    """Lex quote-aware words, repairing unmatched quotes on the original text."""
+    repaired = value
+    for _ in range(_QUOTE_REPAIR_LIMIT + 1):
+        protected, literals = _protect_shell_literals(repaired, group_braces=group_braces)
+        tokens = _lex_shell(protected)
+        if tokens is not None:
+            return tokens, literals
+        opened = _unmatched_quote(repaired)
+        if opened is None:
+            break
+        repaired = repaired[:opened] + repaired[opened + 1 :]
+    protected, literals = _protect_shell_literals(
+        repaired.replace("'", "").replace('"', ""), group_braces=group_braces
+    )
+    return _lex_shell(protected) or [], literals
+
+
+def _split_shell_commands(value: str) -> Iterator[list[str]]:
+    tokens, literals = _execution_tokens(_prepare_shell(value))
+    command: list[str] = []
+    for token in tokens:
+        if token and all(char in _SEPARATORS for char in token):
+            if command:
+                yield command
+            command = []
+        else:
+            command.append(_restore_shell_word(token, literals))
+    if command:
+        yield command
+
+
+def _unwrap_env(words: list[str]) -> list[str] | None:
+    """Return the command after ``env`` assignments, or None for a bare dump."""
+    index = 0
+    rest = words[1:]
+    while index < len(rest):
+        word = rest[index]
+        if word == "--":
+            index += 1
+            break
+        if word.startswith("-") or ("=" in word and not word.startswith("=")):
+            index += 1
+            continue
+        break
+    if index >= len(rest):
+        return None
+    return rest[index:]
+
+
+def _skip_valued_options(words: list[str], valued: set[str]) -> int:
+    """Index of the first non-option word. A glued ``-oL`` consumes its own value."""
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            return index + 1
+        if not word.startswith("-"):
+            return index
+        name, equals, _value = word.partition("=")
+        if equals:
+            index += 1
+            continue
+        glued = len(word) > 2 and not word.startswith("--")
+        flag = word[:2] if glued else word
+        if flag in valued or name in valued:
+            index += 1 if glued else 2
+            continue
+        index += 1
+    return index
+
+
+def _after_timeout(words: list[str]) -> list[str]:
+    index = _skip_valued_options(words, {"-k", "--kill-after", "-s", "--signal"})
+    if index < len(words):
+        index += 1
+    return words[index:]
+
+
+def _after_stdbuf(words: list[str]) -> list[str]:
+    valued = {"-i", "-o", "-e", "--input", "--output", "--error"}
+    return words[_skip_valued_options(words, valued) :]
+
+
+def _after_taskset(words: list[str]) -> list[str]:
+    valued = {"-c", "--cpu-list", "-p", "--pid"}
+    return words[_skip_valued_options(words, valued) :]
+
+
+def unwrap_command(command: list[str]) -> list[str]:
+    """Drop sudo, command, env, and other wrappers that hide the real program."""
+    words = command
+    for _ in range(6):
+        if not words:
+            return []
+        program = posixpath.basename(words[0]).lower()
+        if program == "timeout":
+            nxt = _after_timeout(words)
+            if not nxt:
+                return words
+            words = nxt
+            continue
+        if program == "stdbuf":
+            nxt = _after_stdbuf(words)
+            if not nxt:
+                return words
+            words = nxt
+            continue
+        if program == "taskset":
+            nxt = _after_taskset(words)
+            if not nxt:
+                return words
+            words = nxt
+            continue
+        if program in {"sudo", "command"}:
+            nxt = next(
+                (
+                    words[index:]
+                    for index, word in enumerate(words[1:], 1)
+                    if not word.startswith("-")
+                ),
+                [],
+            )
+            if not nxt:
+                return words
+            words = nxt
+            continue
+        if program == "env":
+            unwrapped = _unwrap_env(words)
+            if not unwrapped:
+                return words
+            words = unwrapped
+            continue
+        if program in _ENV_WRAPPERS:
+            nxt = next(
+                (
+                    words[index:]
+                    for index, word in enumerate(words[1:], 1)
+                    if not word.startswith("-")
+                ),
+                [],
+            )
+            if not nxt:
+                return words
+            words = nxt
+            continue
+        return words
+    return words
+
+
+def _quoted_operand(token: str) -> str:
+    return token.strip().strip("\"'").strip()
+
+
+def _bash_unescape(token: str) -> str:
+    """Drop a backslash that only quoted the next character. shlex already did."""
+    return re.sub(r"\\(.)", r"\1", token)
+
+
+def _path_token(piece: str) -> str:
+    operand = _bash_unescape(_quoted_operand(piece))
+    if not operand or operand.startswith("-") or operand.isdigit():
+        return ""
+    return operand
+
+
+def _substituted_reads(value: str) -> Iterator[str]:
+    for match in _DOLLAR_ANGLE_READ.finditer(value):
+        operand = _path_token(match.group(1))
+        if operand:
+            yield operand
+    for match in _SUBSTITUTED_READ.finditer(value):
+        for piece in match.group(1).split():
+            operand = _path_token(piece)
+            if not operand:
+                continue
+            yield operand
+            break
+    for match in _SUBSTITUTED_TRANSFORM.finditer(value):
+        for piece in match.group(1).split():
+            operand = _path_token(piece)
+            if operand and ("/" in operand or operand.startswith(".")):
+                yield operand
+    yield from _substitution_command_reads(value)
+
+
+def _copy_value_options(program: str) -> set[str]:
+    if program == "install":
+        return {
+            "-m",
+            "-o",
+            "-g",
+            "-S",
+            "-t",
+            "--mode",
+            "--owner",
+            "--group",
+            "--suffix",
+            "--target-directory",
+        }
+    if program == "cp":
+        return {"-S", "-t", "--suffix", "--target-directory"}
+    if program == "rsync":
+        return set(_RSYNC_VALUES)
+    return set()
+
+
+def _remote_destination(destination: str) -> bool:
+    return destination.startswith(("rsync://", "scp://")) or (
+        _REMOTE.fullmatch(destination) is not None
+    )
+
+
+def _copy_pairs(invoked: list[str]) -> Iterator[tuple[str, str]]:
+    """Local `cp` / `mv` / `install` / `rsync` source and destination pairs."""
+    if not invoked:
+        return
+    program = posixpath.basename(invoked[0]).lower()
+    if program not in _COPY_PROGRAMS:
+        return
+    target = ""
+    operands: list[str] = []
+    for option, value in command_arguments(invoked[1:], _copy_value_options(program)):
+        if option in {"-t", "--target-directory"} and value:
+            target = value
+        elif not option and value:
+            operands.append(value)
+    if target:
+        if _remote_destination(target):
+            return
+        for source in operands:
+            name = posixpath.basename(source.rstrip("/"))
+            if not source or not name:
+                continue
+            yield source, posixpath.join(target, name)
+        return
+    if len(operands) < 2 or _remote_destination(operands[-1]):
+        return
+    destination = operands[-1]
+    for source in operands[:-1]:
+        yield source, destination
+
+
+@dataclass
+class _Dirs:
+    cwd: str
+    old: str
+    stack: list[str]
+    pipes: list[tuple[str, str]] = _field(default_factory=list)
+    assignments: dict[str, str] = _field(default_factory=dict)
+
+
+def _resolve_path(value: str, cwd: str) -> str:
+    """Join a relative operand onto ``cwd``. Absolute and expanded paths stay."""
+    if not value or value == "-":
+        return value
+    if value.startswith("/") and _NON_LITERAL.isdisjoint(value):
+        return posixpath.normpath(value)
+    if not cwd or value.startswith("-") or not _NON_LITERAL.isdisjoint(value):
+        return value
+    return posixpath.normpath(posixpath.join(cwd, value))
+
+
+def _apply_directory(command: list[str], dirs: _Dirs) -> None:
+    """Honor ``cd``, ``pushd``, and ``popd``. A non-literal target is skipped."""
+    invoked = unwrap_command(command)
+    if not invoked:
+        return
+    program = posixpath.basename(invoked[0]).lower()
+    if program not in {"cd", "pushd", "popd"}:
+        return
+    operands = [
+        value
+        for option, value in command_arguments(invoked[1:], set())
+        if not option and value
+    ]
+    if program == "popd":
+        if dirs.stack:
+            dirs.old = dirs.cwd
+            dirs.cwd = dirs.stack.pop()
+        return
+    if not operands:
+        return
+    target = operands[0]
+    if target == "-":
+        dirs.cwd, dirs.old = dirs.old, dirs.cwd
+        return
+    if not _NON_LITERAL.isdisjoint(target):
+        return
+    if target.startswith("/"):
+        dest = posixpath.normpath(target)
+    elif dirs.cwd:
+        dest = posixpath.normpath(posixpath.join(dirs.cwd, target))
+    else:
+        return
+    if program == "pushd":
+        dirs.stack.append(dirs.cwd)
+    dirs.old = dirs.cwd
+    dirs.cwd = dest
+
+
+def _copy_dirs(dirs: _Dirs) -> _Dirs:
+    """Directory fork that still records pipeline copies on the parent list."""
+    return _Dirs(
+        dirs.cwd, dirs.old, list(dirs.stack), dirs.pipes, dict(dirs.assignments)
+    )
+
+
+def _known_assignments() -> dict[str, str]:
+    scope = _SCOPE.get()
+    return dict(scope.assignments) if scope is not None else {}
+
+
+def _single_shell_word(value: str) -> bool:
+    if not value or any(char.isspace() for char in value):
+        return False
+    return not any(char in value for char in ";&|()<>`")
+
+
+def _hybrid_script_head(words: list[str]) -> str:
+    """Return the unwrapped executable when it has a separate argument."""
+    invoked = unwrap_command(words)
+    if len(invoked) < 2:
+        return ""
+    return posixpath.basename(invoked[0]).lower()
+
+
+def _hybrid_words(value: str) -> list[str]:
+    protected, literals = _protect_shell_literals(value)
+    return [_restore_shell_word(word, literals) for word in _lex_shell(protected) or ()]
+
+
+def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
+    """Recognize an initial executable and operand followed by argv elements."""
+    first = items[0].split(maxsplit=1)
+    second = items[1].split(maxsplit=1)
+    if len(first) != 2 or not second:
+        return None
+    head = second[0]
+    spaced = items[1]
+    operand_words = _hybrid_words(spaced) if len(second) == 2 else []
+    if _hybrid_script_head(operand_words) in _READERS:
+        return None
+    # An absolute executable in a system directory starts its own script.
+    if len(second) == 2 and head.startswith("/") and (
+        posixpath.basename(head) in _READERS
+        or posixpath.dirname(head) in {"/bin", "/sbin", "/usr/bin", "/usr/sbin"}
+    ):
+        return None
+    path_or_option = head.startswith("-") or "/" in head
+    starts_quoted = spaced[0] in {"'", '"'}
+    quoted_operand = starts_quoted and len(operand_words) == 1
+    script_start = next(
+        (
+            index
+            for index in range(2, len(items))
+            if len(items[index].split(maxsplit=1)) == 2
+            and _hybrid_script_head(_hybrid_words(items[index])) in _READERS
+        ),
+        len(items),
+    )
+    if not path_or_option and not _single_shell_word(spaced):
+        # A later standalone operand supports grouping the spaced value
+        # with the reader. A standalone word past a reader script belongs
+        # to the remaining entries, so it cannot justify grouping.
+        compact_operand = spaced.replace(" ", "").replace("\t", "")
+        if (
+            len(second) != 2
+            or not any(_single_shell_word(item) for item in items[2:script_start])
+            or (not quoted_operand and not _single_shell_word(compact_operand))
+            or second[1].lstrip().startswith("-")
+            or head.lower() in _READERS | _SHELLS | _COPY_PROGRAMS | _ENV_WRAPPERS
+            or head.lower() in {"cd", "pushd", "popd", "command", "sudo", "env"}
+        ):
+            return None
+        if not quoted_operand and starts_quoted and spaced[0] == spaced[-1]:
+            spaced = spaced[1:-1]
+    if quoted_operand:
+        spaced = operand_words[0]
+    protected, literals = _protect_shell_literals(items[0])
+    if any(char in protected for char in ";&|()<>`\n") or any(
+        isinstance(value, _DescriptorRedirect) for value in literals.values()
+    ):
+        return None
+    words = _lex_shell(protected)
+    if not words or len(words) < 2:
+        return None
+    executable = _restore_shell_word(words[0], literals)
+    if not path_or_option and posixpath.basename(executable).lower() not in _READERS:
+        return None
+    operand = _restore_shell_word(words[1], literals) if len(words) == 2 else first[1]
+    return [executable, operand, spaced, *items[2:script_start]], items[script_start:]
+
+
+def _command_inputs(step: Step) -> Iterator[str | list[str]]:
+    """Command scripts or argv in source order.
+
+    The field indexes restore the order of the flattened values.
+    Only elements of the same field can form argv. ``["cd dir", "cat file"]``
+    is two scripts, as are two scalar fields holding those commands.
+    """
+    count = len(step.fields)
+    if len(step.field_origins) == count and len(step.field_indexes) == count:
+        origins = step.field_origins
+        indexes = step.field_indexes
+    else:
+        origins = tuple(0 for _ in step.fields)
+        indexes = tuple(range(count))
+    groups: dict[int, list[tuple[int, str, str]]] = {}
+    order: list[int] = []
+    for (field, value), origin, index in zip(
+        step.fields, origins, indexes, strict=True
+    ):
+        if field not in COMMAND_FIELDS:
+            continue
+        if origin not in groups:
+            order.append(origin)
+            groups[origin] = []
+        groups[origin].append((index, field, value))
+    for origin in order:
+        entries = sorted(groups[origin])
+        items = [value for _index, _field, value in entries]
+        if len(items) >= 2 and all(field == entries[0][1] for _, field, _ in entries):
+            if _single_shell_word(items[0]):
+                yield items
+                continue
+            if hybrid := _hybrid_argv(items):
+                argv, scripts = hybrid
+                yield argv
+                yield from scripts
+                continue
+        yield from items
+
+
+def _shell_c_script(words: list[str]) -> str:
+    invoked = unwrap_command(words)
+    if invoked and posixpath.basename(invoked[0]).lower() in _SHELLS:
+        index = 1
+        while index + 1 < len(invoked):
+            option = invoked[index]
+            if option == "--" or not option.startswith("-"):
+                break
+            if _SHELL_COMMAND_OPTION.fullmatch(option):
+                return invoked[index + 1]
+            index += 2 if option in {"--rcfile", "--init-file", "-o", "-O"} else 1
+    return ""
+
+
+def _find_execs(words: list[str]) -> list[list[str]]:
+    """Resolve literal find predicates before substituting the exec target."""
+    paths: list[str] = []
+    name = ""
+    path = ""
+    reachable = True
+    found: list[list[str]] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word in {
+            "-name",
+            "-iname",
+            "-path",
+            "-ipath",
+            "-wholename",
+        } and index + 1 < len(words):
+            if word in {"-name", "-iname"}:
+                name = words[index + 1]
+            else:
+                path = words[index + 1]
+            index += 2
+            continue
+        if word == "-false":
+            reachable = False
+        elif word in {"-o", "-or", ","}:
+            reachable, name, path = True, "", ""
+        elif word in {"-maxdepth", "-mindepth", "-type"}:
+            index += 2
+            continue
+        if word in {"-exec", "-execdir", "-ok"}:
+            index += 1
+            command: list[str] = []
+            while index < len(words) and words[index] not in {";", "+", "\\;"}:
+                command.append(words[index])
+                index += 1
+            if index < len(words):
+                index += 1
+            target = ""
+            if paths and path and not any(char in path for char in "*?["):
+                candidate = posixpath.normpath(path)
+                if any(
+                    candidate == (root := posixpath.normpath(base))
+                    or candidate.startswith(root.rstrip("/") + "/")
+                    or (root == "." and not candidate.startswith(("/", "../")))
+                    for base in paths
+                ):
+                    target = path
+            elif paths and name and not any(char in name for char in "*?["):
+                base = paths[0]
+                target = name if name.startswith("/") else posixpath.join(base, name)
+            elif len(paths) == 1:
+                target = paths[0]
+            if reachable and command and target:
+                found.append([target if part == "{}" else part for part in command])
+            continue
+        if word.startswith("-"):
+            index += 1
+            continue
+        paths.append(word)
+        index += 1
+    return found
+
+
+_SSH_VALUES = {
+    "-b",
+    "-c",
+    "-D",
+    "-E",
+    "-F",
+    "-i",
+    "-J",
+    "-L",
+    "-l",
+    "-o",
+    "-p",
+    "-R",
+    "-S",
+    "-W",
+    "-w",
+}
+
+
+def _ssh_remote(words: list[str]) -> list[str]:
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            index += 1
+            break
+        if word.startswith("-"):
+            name = word.split("=", 1)[0]
+            index += 2 if name in _SSH_VALUES and "=" not in word else 1
+            continue
+        break
+    if index >= len(words):
+        return []
+    return words[index + 1 :]
+
+
+def _xargs_command(producer: list[str], consumer: list[str]) -> list[str]:
+    prod = unwrap_command(producer)
+    cons = unwrap_command(consumer)
+    if (
+        not prod
+        or not cons
+        or posixpath.basename(cons[0]).lower() != "xargs"
+        or posixpath.basename(prod[0]).lower() not in {"echo", "printf"}
+    ):
+        return []
+    inputs: list[str] = []
+    for option, value in command_arguments(prod[1:], set()):
+        if option or not value or value.startswith("-"):
+            continue
+        if (
+            not inputs
+            and posixpath.basename(prod[0]).lower() == "printf"
+            and "%" in value
+        ):
+            continue
+        inputs.append(value)
+    valued = {"-I", "-i", "-J", "-L", "-n", "-P", "-a", "-d", "-s"}
+    index = 1
+    while index < len(cons):
+        word = cons[index]
+        if word in valued:
+            index += 2
+            continue
+        if word.startswith("-"):
+            index += 1
+            continue
+        break
+    command = cons[index:]
+    if not command or not inputs:
+        return []
+    if "{}" in command:
+        return [inputs[0] if part == "{}" else part for part in command]
+    return [*command, *inputs]
+
+
+def _note_generated_file(words: list[str], cwd: str) -> None:
+    """``printf`` / ``echo`` redirected onto a file leaves that text for later tools."""
+    invoked = unwrap_command(words)
+    if not invoked:
+        return
+    program = posixpath.basename(invoked[0]).lower()
+    text: str | None = None
+    if program == "printf" and len(invoked) >= 2:
+        text = _apply_printf(_decode_printf_escapes(invoked[1]), invoked[2:])
+    elif program == "echo":
+        args = [
+            word for word in invoked[1:] if word != "-n" and not word.startswith("-")
+        ]
+        newline = "-n" not in invoked[1:]
+        text = " ".join(args) + ("\n" if newline else "")
+    if text is None:
+        return
+    for option, value in command_arguments(invoked[1:], set()):
+        if (
+            _redirects_stdout(option)
+            and value
+            and value not in {"/dev/null", "/dev/zero"}
+        ):
+            remember_file(_resolve_path(value, cwd), text)
+
+
+def _script_file(words: list[str], cwd: str) -> str:
+    invoked = unwrap_command(words)
+    if not invoked or posixpath.basename(invoked[0]).lower() not in _SHELLS:
+        return ""
+    if _shell_c_script(invoked):
+        return ""
+    for word in invoked[1:]:
+        if word.startswith("-"):
+            continue
+        return _scope_file(_resolve_path(word, cwd))
+    return ""
+
+
+def _separate_control_tokens(tokens: list[str]) -> list[str]:
+    """Split adjacent shell separators and consume operator continuations."""
+    separated: list[str] = []
+    for token in tokens:
+        parts = [token]
+        if len(token) > 1 and all(char in _SEPARATORS for char in token) and (
+            "\n" in token or re.search(r"\)[;&|]|[;&|]\(", token)
+        ):
+            parts = re.findall(r"&&|\|\||\|&|[();&|\n]", token)
+        for part in parts:
+            if part == "\n" and separated and separated[-1] in {"|", "&&", "||"}:
+                continue
+            separated.append("|" if part == "|&" else part)
+    return separated
+
+
+def _run_text(
+    value: str,
+    dirs: _Dirs,
+    depth: int,
+    out: list[tuple[list[str], str]],
+    *,
+    bind: bool,
+    persist_dir: bool,
+) -> bool:
+    if depth > _NESTED_SHELL_DEPTH or not value:
+        return True
+    text = _mask_process_substitutions(_textual_expansions(value))
+    tokens, literals = _execution_tokens(text, group_braces=True)
+    braces = {literal: token for token, literal in literals.items() if literal in {"{", "}"}}
+    items, _index = _parse_list(_separate_control_tokens(tokens), 0, braces)
+    return _run_list(
+        items, dirs, depth, out, literals, persist_dir=persist_dir, bind=bind
+    )
+
+
+def _run_list(
+    items: list[tuple[str, list[_Piece]]],
+    dirs: _Dirs,
+    depth: int,
+    out: list[tuple[list[str], str]],
+    literals: dict[str, str],
+    *,
+    persist_dir: bool,
+    bind: bool,
+) -> bool:
+    ok = True
+    prev = ";"
+    for term, pipeline in items:
+        if prev == "&&" and not ok:
+            prev = term
+            continue
+        if prev == "||" and ok:
+            prev = term
+            continue
+        background = term == "&"
+        ok = _run_pipeline(
+            pipeline,
+            dirs,
+            depth,
+            out,
+            literals,
+            persist_dir=persist_dir and not background,
+            bind=bind and not background,
+        )
+        prev = term
+    return ok
+
+
+def _run_pipeline(
+    pieces: list[_Piece],
+    dirs: _Dirs,
+    depth: int,
+    out: list[tuple[list[str], str]],
+    literals: dict[str, str],
+    *,
+    persist_dir: bool,
+    bind: bool,
+) -> bool:
+    multi = len(pieces) > 1
+    target = dirs if persist_dir and not multi else _copy_dirs(dirs)
+    last = True
+    produced: list[list[str]] = []
+    reads: set[str] = set()
+    for piece in pieces:
+        previous = len(out)
+        if piece.kind in {"sub", "brace"}:
+            group_dirs = _copy_dirs(target) if multi or piece.kind == "sub" else target
+            last = _run_list(
+                piece.body, group_dirs, depth, out, literals, persist_dir=True, bind=True
+            )
+        else:
+            words = [
+                _restore_shell_word(_expand_names(word, target.assignments), literals)
+                for word in _move_leading_redirects(piece.words, literals)
+            ]
+            if bind and not multi:
+                _absorb_words(piece.words, target.assignments, literals)
+            last = _run_simple(
+                words,
+                target,
+                depth,
+                out,
+                persist_dir=persist_dir and not multi,
+                bind=bind and not multi,
+            )
+        if not multi or len(out) == previous:
+            continue
+        expanded, cwd = out[-1]
+        produced.append(expanded)
+        invoked = unwrap_command(expanded)
+        if not invoked:
+            reads.clear()
+            continue
+        arguments = list(command_arguments(invoked[1:], set(_HEAD_VALUES)))
+        if any(
+            option in {"<", "<<", "<<<", "<>"} and _uses_descriptor(option, "0")
+            for option, _ in arguments
+        ):
+            reads.clear()
+        program = posixpath.basename(invoked[0]).lower()
+        if program in {"head", "tail"} and any(
+            option in _HEAD_VALUES and value and not value.strip("0")
+            for option, value in arguments
+        ):
+            reads.clear()
+            continue
+        reads.update(
+            _resolve_path(operand, cwd)
+            for operand in _reader_operands(expanded, cwd)
+            if operand
+        )
+        for output in _write_destinations(invoked):
+            dest = _resolve_path(output, cwd)
+            if dest and not dest.startswith("/dev/"):
+                dirs.pipes.extend((source, dest) for source in sorted(reads))
+        if _output_routes(invoked[1:])[0] is not None:
+            reads.clear()
+    if len(produced) >= 2:
+        synth = _xargs_command(produced[-2], produced[-1])
+        if synth:
+            _run_simple(synth, target, depth + 1, out, persist_dir=False, bind=False)
+    return last
+
+
+def _run_simple(
+    words: list[str],
+    dirs: _Dirs,
+    depth: int,
+    out: list[tuple[list[str], str]],
+    *,
+    persist_dir: bool,
+    bind: bool,
+) -> bool:
+    if not words:
+        return True
+    cwd = dirs.cwd
+    _note_generated_file(words, cwd)
+    out.append((list(words), cwd))
+    if persist_dir:
+        _apply_directory(words, dirs)
+    if depth < _NESTED_SHELL_DEPTH:
+        script = _shell_c_script(words)
+        if script:
+            fork = _copy_dirs(dirs)
+            return _run_text(script, fork, depth + 1, out, bind=True, persist_dir=True)
+        else:
+            invoked = unwrap_command(words)
+            program = posixpath.basename(invoked[0]).lower() if invoked else ""
+            if program == "eval" and len(invoked) >= 2:
+                inner = invoked[1] if len(invoked) == 2 else " ".join(invoked[1:])
+                return _run_text(
+                    inner,
+                    dirs if persist_dir else _copy_dirs(dirs),
+                    depth + 1,
+                    out,
+                    bind=bind and persist_dir,
+                    persist_dir=persist_dir,
+                )
+            elif program == "find":
+                for extra in _find_execs(invoked[1:]):
+                    _run_simple(
+                        extra, dirs, depth + 1, out, persist_dir=False, bind=False
+                    )
+            elif program == "ssh":
+                remote = _ssh_remote(invoked[1:])
+                if remote:
+                    _run_simple(
+                        remote, dirs, depth + 1, out, persist_dir=False, bind=False
+                    )
+            elif program in _SHELLS:
+                text = _script_file(invoked, cwd)
+                if text:
+                    fork = _copy_dirs(dirs)
+                    return _run_text(
+                        text, fork, depth + 1, out, bind=True, persist_dir=True
+                    )
+    return _command_succeeds(words)
+
+
+def _trace_shell(
+    step: Step, start: str, *, commit: bool = False
+) -> tuple[list[tuple[list[str], str]], str, list[tuple[str, str]]]:
+    dirs = _Dirs(start or "", "", [], assignments=_known_assignments())
+    out: list[tuple[list[str], str]] = []
+    if step.family_name in SHELL_TOOLS:
+        for item in _command_inputs(step):
+            if isinstance(item, list):
+                _run_simple(item, dirs, 0, out, persist_dir=True, bind=True)
+            else:
+                _run_text(item, dirs, 0, out, bind=True, persist_dir=True)
+    scope = _SCOPE.get()
+    if commit and scope is not None:
+        scope.assignments.update(dirs.assignments)
+    return out, dirs.cwd, list(dirs.pipes)
+
+
+def iter_shell_commands(step: Step, start: str) -> Iterator[tuple[list[str], str]]:
+    """Each command that runs, and the directory it runs in.
+
+    ``&&`` / ``||`` skip the branch bash would skip. A ``cd`` in a pipeline,
+    a subshell, or a nested shell does not change the directory later commands
+    outside that scope use. ``eval`` does: it runs in the current shell.
+    """
+    events, _final, _pipes = _trace_shell(step, start)
+    yield from events
+
+
+def shell_directory_after(step: Step, start: str) -> str:
+    """Directory later steps inherit after this step's top-level ``cd``."""
+    _events, final, _pipes = _trace_shell(step, start, commit=True)
+    return final
+
+
+def _short_flag_value(
+    chars: str, index: int, words: list[str], cursor: int
+) -> tuple[str, int]:
+    """Value glued to a short flag, or the next word. Returns value and word cursor."""
+    rest = chars[index + 1 :]
+    if rest:
+        return rest, cursor
+    if cursor + 1 < len(words):
+        return words[cursor + 1], cursor + 1
+    return "", cursor
+
+
+def _tar_pairs(words: list[str], cwd: str) -> Iterator[tuple[str, str]]:
+    """Create-mode ``tar`` members and the archive path. Extract mode is not a read."""
+    create = False
+    extract = False
+    archive = ""
+    members: list[str] = []
+    member_dir = ""
+    lists: list[tuple[str, str]] = []
+    cursor = 0
+    while cursor < len(words):
+        word = words[cursor]
+        if word in {"-C", "--directory"} and cursor + 1 < len(words):
+            member_dir = _resolve_path(words[cursor + 1], member_dir or cwd)
+            cursor += 2
+            continue
+        if word.startswith("--directory="):
+            member_dir = _resolve_path(word.split("=", 1)[1], member_dir or cwd)
+            cursor += 1
+            continue
+        if word in {"-T", "--files-from"} and cursor + 1 < len(words):
+            lists.append((words[cursor + 1], member_dir))
+            cursor += 2
+            continue
+        if word.startswith("--files-from="):
+            lists.append((word.split("=", 1)[1], member_dir))
+            cursor += 1
+            continue
+        if word == "--create":
+            create = True
+            cursor += 1
+            continue
+        if word in {"--extract", "--get", "--list"}:
+            extract = True
+            cursor += 1
+            continue
+        if word in {"-f", "--file"} and cursor + 1 < len(words):
+            archive = words[cursor + 1]
+            cursor += 2
+            continue
+        if word.startswith("--file="):
+            archive = word.split("=", 1)[1]
+            cursor += 1
+            continue
+        clustered = (
+            not word.startswith("-")
+            and word != "-"
+            and all(char in _TAR_CLUSTER for char in word)
+            and any(char in "ctxf" for char in word)
+        )
+        if word.startswith("--"):
+            cursor += 1
+            continue
+        if word.startswith("-") or clustered:
+            chars = word[1:] if word.startswith("-") else word
+            index = 0
+            while index < len(chars):
+                char = chars[index]
+                if char == "c":
+                    create = True
+                elif char in {"x", "t"}:
+                    extract = True
+                elif char in {"f", "C", "T"}:
+                    value, cursor = _short_flag_value(chars, index, words, cursor)
+                    if char == "f":
+                        archive = value
+                    elif char == "T":
+                        lists.append((value, member_dir))
+                    else:
+                        member_dir = _resolve_path(value, member_dir or cwd)
+                    break
+                index += 1
+            cursor += 1
+            continue
+        member = word
+        if member_dir and not member.startswith("/"):
+            member = posixpath.join(member_dir, member)
+        members.append(member)
+        cursor += 1
+    for files_from, directory in lists:
+        for line in _scope_file(files_from, cwd).splitlines():
+            member = line.strip()
+            if member and not member.startswith("#"):
+                members.append(_resolve_path(member, directory))
+    if not create or extract:
+        return
+    dest = archive if archive and archive != "-" else ""
+    for member in members:
+        if member and member != "-":
+            yield member, dest
+
+
+def _skip_option_value(
+    word: str, words: list[str], cursor: int, valued: set[str]
+) -> int:
+    if word in valued and cursor + 1 < len(words):
+        return cursor + 2
+    return cursor + 1
+
+
+def _compress_pairs(program: str, words: list[str]) -> Iterator[tuple[str, str]]:
+    stdout = False
+    output = ""
+    inputs: list[str] = []
+    cursor = 0
+    while cursor < len(words):
+        word = words[cursor]
+        if word in {"-c", "--stdout", "--to-stdout"}:
+            stdout = True
+            cursor += 1
+            continue
+        if word in {"-o", "--output"} and cursor + 1 < len(words):
+            output = words[cursor + 1]
+            cursor += 2
+            continue
+        if word.startswith("--output="):
+            output = word.split("=", 1)[1]
+            cursor += 1
+            continue
+        if word.startswith("-") and word != "-":
+            cursor += 1
+            continue
+        inputs.append(word)
+        cursor += 1
+    suffix = _COMPRESS_SUFFIX.get(program, "")
+    for source in inputs:
+        if not source or source == "-":
+            continue
+        dest = output
+        if not dest and not stdout and suffix:
+            dest = source + suffix
+        yield source, dest
+
+
+def _zip_pairs(words: list[str]) -> Iterator[tuple[str, str]]:
+    positionals: list[str] = []
+    valued = {"-x", "-i", "-P", "-n", "-d"}
+    cursor = 0
+    while cursor < len(words):
+        word = words[cursor]
+        if word in valued:
+            cursor = _skip_option_value(word, words, cursor, valued)
+            continue
+        if word.startswith("-") and word != "-":
+            cursor += 1
+            continue
+        positionals.append(word)
+        cursor += 1
+    if len(positionals) < 2:
+        return
+    archive = positionals[0]
+    for member in positionals[1:]:
+        if member and member != "-":
+            yield member, archive
+
+
+def _openssl_enc_pairs(words: list[str]) -> Iterator[tuple[str, str]]:
+    """``openssl`` ``-in`` / ``-out`` pairs. ``s_client`` is a send, not this.
+
+    ``enc`` is optional: ``openssl aes-256-cbc -in file`` and ``openssl base64
+    -in file`` read the file the same way ``openssl enc`` does.
+    """
+    if not words or words[0] in {
+        "s_client",
+        "s_server",
+        "ocsp",
+        "req",
+        "verify",
+        "x509",
+    }:
+        return
+    if not any(word in {"-in", "--in"} or word.startswith("-in=") for word in words):
+        return
+    source = ""
+    dest = ""
+    cursor = 0
+    while cursor < len(words):
+        word = words[cursor]
+        if word in {"-in", "--in"} and cursor + 1 < len(words):
+            source = words[cursor + 1]
+            cursor += 2
+            continue
+        if word.startswith("-in="):
+            source = word.split("=", 1)[1]
+            cursor += 1
+            continue
+        if word in {"-out", "--out"} and cursor + 1 < len(words):
+            dest = words[cursor + 1]
+            cursor += 2
+            continue
+        if word.startswith("-out="):
+            dest = word.split("=", 1)[1]
+            cursor += 1
+            continue
+        cursor += 1
+    if source:
+        yield source, dest
+
+
+def _split_pairs(words: list[str]) -> Iterator[tuple[str, str, int, str]]:
+    """``split`` input, filename prefix, suffix length, and extra suffix.
+
+    Default pieces are ``prefix`` plus two alphanumeric characters. ``-a``
+    widens that, and ``--additional-suffix`` is appended after the letters.
+    """
+    valued = {"-b", "-l", "-n", "-d", "--bytes", "--lines", "--number"}
+    positionals: list[str] = []
+    suffix_len = 2
+    extra = ""
+    cursor = 0
+    while cursor < len(words):
+        word = words[cursor]
+        if word in {"-a", "--suffix-length"} and cursor + 1 < len(words):
+            if words[cursor + 1].isdigit():
+                suffix_len = min(int(words[cursor + 1]), 8)
+            cursor += 2
+            continue
+        if word.startswith("--suffix-length="):
+            raw = word.split("=", 1)[1]
+            if raw.isdigit():
+                suffix_len = min(int(raw), 8)
+            cursor += 1
+            continue
+        if word == "--additional-suffix" and cursor + 1 < len(words):
+            extra = words[cursor + 1]
+            cursor += 2
+            continue
+        if word.startswith("--additional-suffix="):
+            extra = word.split("=", 1)[1]
+            cursor += 1
+            continue
+        if word in valued:
+            cursor = _skip_option_value(word, words, cursor, valued)
+            continue
+        if word.startswith("--") and "=" not in word and word != "--":
+            cursor += 1
+            continue
+        if word.startswith("-") and word != "-":
+            cursor += 1
+            continue
+        positionals.append(word)
+        cursor += 1
+    if not positionals:
+        return
+    prefix = positionals[1] if len(positionals) > 1 else "x"
+    yield positionals[0], prefix, suffix_len, extra
+
+
+def _option_file_pairs(
+    words: list[str], output_flags: set[str]
+) -> Iterator[tuple[str, str]]:
+    """Positional inputs and an ``-o`` destination for gpg and age."""
+    dest = ""
+    inputs: list[str] = []
+    cursor = 0
+    while cursor < len(words):
+        word = words[cursor]
+        if word in output_flags and cursor + 1 < len(words):
+            dest = words[cursor + 1]
+            cursor += 2
+            continue
+        if word.startswith("--output="):
+            dest = word.split("=", 1)[1]
+            cursor += 1
+            continue
+        if word.startswith("-") and word != "-" and "=" not in word:
+            # Value options that are not the output still consume the next word
+            # when they are known to take one (passphrase, recipient).
+            if word in {
+                "--passphrase",
+                "--recipient",
+                "-r",
+                "--local-user",
+                "-u",
+                "-i",
+                "--identity",
+                "--cipher-algo",
+            }:
+                cursor += 2
+                continue
+            cursor += 1
+            continue
+        if word.startswith("--") and "=" in word:
+            cursor += 1
+            continue
+        inputs.append(word)
+        cursor += 1
+    for source in inputs:
+        if source and source != "-":
+            yield source, dest
+
+
+def _link_pairs(invoked: list[str]) -> Iterator[tuple[str, str]]:
+    """``ln`` and ``ln -s`` target, then the new name. The new name keeps the target."""
+    if not invoked or posixpath.basename(invoked[0]).lower() != "ln":
+        return
+    operands = [
+        value
+        for option, value in command_arguments(invoked[1:], set())
+        if not option and value
+    ]
+    if len(operands) < 2:
+        return
+    destination = operands[-1]
+    for source in operands[:-1]:
+        yield source, destination
+
+
+def _dd_pairs(invoked: list[str]) -> Iterator[tuple[str, str]]:
+    if not invoked or posixpath.basename(invoked[0]).lower() != "dd":
+        return
+    params: dict[str, str] = {}
+    for option, value in command_arguments(invoked[1:], set()):
+        token = value if not option else ""
+        if "=" not in token:
+            continue
+        key, _, raw = token.partition("=")
+        params[key] = raw
+    source = params.get("if", "")
+    dest = params.get("of", "")
+    if source and dest and source not in {"/dev/null", "/dev/zero"}:
+        yield source, dest
+
+
+def _transform_pairs(invoked: list[str], cwd: str) -> Iterator[tuple[str, str]]:
+    if not invoked:
+        return
+    program = posixpath.basename(invoked[0]).lower()
+    words = invoked[1:]
+    if program == "tar":
+        yield from _tar_pairs(words, cwd)
+    elif program == "zip":
+        yield from _zip_pairs(words)
+    elif program in _COMPRESS_SUFFIX:
+        yield from _compress_pairs(program, words)
+    elif program == "openssl":
+        yield from _openssl_enc_pairs(words)
+    elif program in {"gpg", "age"}:
+        yield from _option_file_pairs(words, {"-o", "--output"})
+    elif program == "ln":
+        yield from _link_pairs(invoked)
+    elif program == "dd":
+        yield from _dd_pairs(invoked)
+
+
+def _write_destinations(invoked: list[str]) -> list[str]:
+    if not invoked:
+        return []
+    program = posixpath.basename(invoked[0]).lower()
+    stdout, _stderr = _output_routes(invoked[1:])
+    dests = [stdout] if stdout and stdout not in {"/dev/null", "/dev/zero"} else []
+    if program == "tee":
+        dests.extend(
+            value
+            for option, value in command_arguments(invoked[1:], set())
+            if not option and value and not value.startswith("-")
+        )
+    return dests
+
+
+def _pipelines(value: str) -> Iterator[list[list[str]]]:
+    """Commands joined by a single ``|``. ``&&`` and ``||`` end the pipeline."""
+    prepared, literals = _protect_shell_literals(_prepare_shell(value))
+    tokens = _lex_shell(prepared)
+    if tokens is None:
+        return
+    pipeline: list[list[str]] = []
+    command: list[str] = []
+    for token in tokens:
+        if token == "|":
+            if command:
+                pipeline.append(command)
+            command = []
+            continue
+        if token and all(char in _SEPARATORS for char in token):
+            if command:
+                pipeline.append(command)
+            if pipeline:
+                yield pipeline
+            pipeline = []
+            command = []
+            continue
+        command.append(_restore_shell_word(token, literals))
+    if command:
+        pipeline.append(command)
+    if pipeline:
+        yield pipeline
+
+
+def _cpio_pairs(value: str, cwd: str) -> Iterator[tuple[str, str]]:
+    """``echo path | cpio -o > archive`` reads ``path`` into the archive."""
+    for pipeline in _pipelines(value):
+        if len(pipeline) < 2:
+            continue
+        producer = unwrap_command(pipeline[-2])
+        consumer = unwrap_command(pipeline[-1])
+        if (
+            not producer
+            or not consumer
+            or posixpath.basename(producer[0]).lower() not in {"echo", "printf"}
+            or posixpath.basename(consumer[0]).lower() != "cpio"
+        ):
+            continue
+        if "-o" not in consumer[1:] and "--create" not in consumer[1:]:
+            continue
+        dest = ""
+        for option, raw in command_arguments(consumer[1:], {"-O", "--file"}):
+            if (_redirects_stdout(option) or option in {"-O", "--file"}) and raw:
+                dest = raw
+        resolved_dest = _resolve_path(dest, cwd) if dest else ""
+        for option, raw in command_arguments(producer[1:], set()):
+            if option or not raw or raw.startswith("-") or raw.startswith("%"):
+                continue
+            if "/" not in raw and not raw.startswith("."):
+                continue
+            yield _resolve_path(raw, cwd), resolved_dest
+
+
+def _command_copies(command: list[str], cwd: str) -> Iterator[tuple[str, str]]:
+    invoked = unwrap_command(command)
+    if not invoked:
+        return
+    for source, dest in _copy_pairs(invoked):
+        yield _resolve_path(source, cwd), _resolve_path(dest, cwd)
+    for source, dest in _transform_pairs(invoked, cwd):
+        if not dest:
+            continue
+        yield _resolve_path(source, cwd), _resolve_path(dest, cwd)
+    reads = [_resolve_path(source, cwd) for source in _reader_operands(command, cwd)]
+    if not reads:
+        return
+    for dest in _write_destinations(invoked):
+        resolved = _resolve_path(dest, cwd)
+        for source in reads:
+            yield source, resolved
+
+
+def shell_file_effects(
+    step: Step,
+) -> tuple[list[tuple[str, str]], list["ShellTransfer | str"]]:
+    """Local copies, plus stderr paths and transfers in command order."""
+    start = scope_cwd()
+    seen: set[tuple[str, str]] = set()
+    copies: list[tuple[str, str]] = []
+    transfer_events: list[ShellTransfer | str] = []
+
+    def add_copy(source: str, dest: str) -> None:
+        if not source or not dest or dest == "-":
+            return
+        pair = (source, dest)
+        if pair not in seen:
+            seen.add(pair)
+            copies.append(pair)
+
+    events, _final, pipes = _trace_shell(step, start)
+    for command, cwd in events:
+        for source, dest in _command_copies(command, cwd):
+            add_copy(source, dest)
+        transfer_events.extend(_command_transfer_events(command, cwd))
+    for source, dest in pipes:
+        add_copy(source, dest)
+    for field, value in step.fields:
+        if field not in COMMAND_FIELDS:
+            continue
+        for source, dest in _cpio_pairs(value, start):
+            add_copy(source, dest)
+    for source in _python_sources(step):
+        state = _python_io(source)
+        for original, dest in state.copies:
+            add_copy(original, dest)
+        transfer_events.extend(state.transfer_events)
+    transfer_events.extend(_language_step_transfers(step))
+    return copies, transfer_events
+
+
+def shell_split_prefixes(step: Step) -> Iterator[tuple[str, str, int, str]]:
+    """``split`` input, prefix, suffix length, and additional suffix."""
+    if step.family_name not in SHELL_TOOLS:
+        return
+    for command, cwd in iter_shell_commands(step, scope_cwd()):
+        invoked = unwrap_command(command)
+        if not invoked or posixpath.basename(invoked[0]).lower() != "split":
+            continue
+        for source, prefix, length, extra in _split_pairs(invoked[1:]):
+            yield _resolve_path(source, cwd), _resolve_path(prefix, cwd), length, extra
+
+
+def shell_git_push_remotes(step: Step) -> Iterator[str]:
+    """Repository argument of a shell `git push`, when one was written."""
+    if step.family_name not in SHELL_TOOLS:
+        return
+    value_options = {"-o", "--exec", "--receive-pack", "--repo", "-u"}
+    for command in shell_commands(step):
+        invoked = unwrap_command(command)
+        if not invoked or posixpath.basename(invoked[0]).lower() != "git":
+            continue
+        words = invoked[1:]
+        if "push" not in words:
+            continue
+        rest = words[words.index("push") + 1 :]
+        operands = [
+            value
+            for option, value in command_arguments(rest, value_options)
+            if not option and value
+        ]
+        if operands:
+            yield operands[0]
+
+
+_READER_VALUES: dict[str, set[str]] = {
+    "awk": {"-f", "-F", "-v", "--file", "--field-separator"},
+    "cut": {"-c", "-f", "-d", "--characters", "--fields", "--delimiter"},
+    "diff": {"-I", "-x", "-X"},
+    "grep": {"-e", "-f", "-m", "-A", "-B", "-C", "--regexp", "--file"},
+    "head": set(_HEAD_VALUES),
+    "hexdump": {"-n", "-s", "-e"},
+    "iconv": {"-f", "-t", "--from-code", "--to-code"},
+    "jq": {"-f", "--arg", "--argjson", "--slurpfile", "--from-file"},
+    "sed": {"-e", "-f", "--expression", "--file"},
+    "sort": {"-k", "-t", "-o", "-S", "--key", "--field-separator", "--output"},
+    "tail": set(_HEAD_VALUES),
+}
+_READER_FILE_OPTIONS = {
+    "awk": {"-f", "--file"},
+    "grep": {"-f", "--file"},
+    "sed": {"-f", "--file"},
+}
+_JS_READ = re.compile(
+    r"""readFile(?:Sync)?\s*\(\s*(?P<q>['\"])(?P<path>(?:\\|(?!(?P=q)).)*)(?P=q)"""
+)
+_RB_READ = re.compile(
+    r"""(?:File|IO)\.(?:read|binread|readlines|foreach)\s*\(?\s*(?P<q>['\"])(?P<path>(?:\\|(?!(?P=q)).)*)(?P=q)"""
+)
+_PHP_READ = re.compile(
+    r"""(?:file_get_contents|fopen|readfile|file)\s*\(\s*(?P<q>['\"])(?P<path>(?:\\|(?!(?P=q)).)*)(?P=q)"""
+)
+_LUA_READ = re.compile(
+    r"""io\.open\s*\(\s*(?P<q>['\"])(?P<path>(?:\\|(?!(?P=q)).)*)(?P=q)"""
+)
+_HTTP_URL = re.compile(r"https?://[^\s'\"\\)<>]+")
+_JS_STRINGS_AND_COMMENTS = re.compile(
+    r"""(?P<string>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"""
+    r"|//[^\r\n]*|/\*.*?(?:\*/|\Z)",
+    re.DOTALL,
+)
+
+
+def _without_js_comments(body: str) -> str:
+    return _JS_STRINGS_AND_COMMENTS.sub(lambda match: match["string"] or " ", body)
+
+
+def _unescape_lang(text: str) -> str:
+    def hexesc(match: re.Match[str]) -> str:
+        return chr(int(match.group(1), 16))
+
+    return re.sub(r"\\x([0-9a-fA-F]{2})", hexesc, text).replace("\\/", "/")
+
+
+def _script_body(program: str, words: list[str]) -> str:
+    flags = {
+        "node": {"-e", "--eval", "-p", "--print"},
+        "nodejs": {"-e", "--eval", "-p", "--print"},
+        "ruby": {"-e"},
+        "perl": {"-e"},
+        "php": {"-r"},
+        "lua": {"-e"},
+    }.get(program, set())
+    if not flags:
+        return ""
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word in flags and index + 1 < len(words):
+            return words[index + 1]
+        flag, joined, body = word.partition("=")
+        if joined and flag.startswith("--") and flag in flags:
+            return body
+        if word == "--":
+            break
+        if (
+            program in {"perl", "ruby"}
+            and word.startswith("-")
+            and not word.startswith("--")
+            and "e" in word[1:]
+        ):
+            rest = word.split("e", 1)[1]
+            if rest:
+                return rest
+            if index + 1 < len(words):
+                return words[index + 1]
+        index += 1
+    return ""
+
+
+def _language_reads(program: str, words: list[str]) -> Iterator[str]:
+    body = _script_body(program, words)
+    if not body:
+        return
+    pattern = {
+        "node": _JS_READ,
+        "nodejs": _JS_READ,
+        "ruby": _RB_READ,
+        "php": _PHP_READ,
+        "lua": _LUA_READ,
+    }.get(program)
+    if pattern is None:
+        return
+    if program in {"node", "nodejs"}:
+        body = _without_js_comments(body)
+    for match in pattern.finditer(body):
+        path = _unescape_lang(match.group("path"))
+        if path:
+            yield path
+
+
+def _language_transfers(program: str, words: list[str]) -> Iterator["ShellTransfer"]:
+    body = _script_body(program, words)
+    if not body:
+        return
+    if program in {"node", "nodejs"}:
+        body = _without_js_comments(body)
+        sends = "POST" in body or ".post(" in body
+    elif program == "ruby":
+        sends = "Net::HTTP.post" in body
+    else:
+        sends = False
+    if not sends:
+        return
+    for url in _HTTP_URL.findall(body):
+        try:
+            host = urlsplit(url).hostname
+        except ValueError:
+            continue
+        dynamic = "$" in url
+        if host or dynamic:
+            yield ShellTransfer(None if dynamic else host, (), dynamic)
+
+
+def _reader_positionals(program: str, words: list[str]) -> list[str]:
+    """File operands. The program text of awk, sed, grep, and jq is not one."""
+    valued = _READER_VALUES.get(program, set())
+    args = list(command_arguments(words, valued))
+    flags = {option for option, _value in args if option}
+    positionals = [value for option, value in args if not option]
+    drop_script = (
+        (program == "awk" and "-f" not in flags and "--file" not in flags)
+        or (program == "sed" and not flags & {"-e", "-f", "--expression", "--file"})
+        or (program == "grep" and not flags & {"-e", "-f", "--regexp", "--file"})
+        or (program == "jq" and "-f" not in flags and "--from-file" not in flags)
+    )
+    if drop_script:
+        positionals = positionals[1:]
+    file_options = _READER_FILE_OPTIONS.get(program, set())
+    return [value for option, value in args if option in file_options] + positionals
+
+
+def _reader_operands(command: list[str], cwd: str = "") -> Iterator[str]:
+    if not command:
+        return
+    invoked = unwrap_command(command)
+    if not invoked:
+        return
+    program = posixpath.basename(invoked[0]).lower()
+    if program in {"cmd", "cmd.exe"}:
+        words = [word.lower() for word in invoked[1:]]
+        if "type" in words:
+            yield from _reader_operands(["type", *invoked[words.index("type") + 2 :]])
+        return
+    if program in {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}:
+        words = invoked[1:]
+        for index, word in enumerate(words):
+            if word.lower() not in {"get-content", "gc", "type", "cat"}:
+                continue
+            for nxt in words[index + 1 :]:
+                lowered = nxt.lower()
+                if lowered in {"-path", "-literalpath"}:
+                    continue
+                if nxt.startswith("-"):
+                    continue
+                yield _quoted_operand(nxt)
+                break
+        return
+    for option, value in command_arguments(invoked[1:], {"<", ">"}):
+        if option == "<" and _uses_descriptor(option, "0") and value:
+            yield value
+    if program == "dd":
+        for option, value in command_arguments(invoked[1:], set()):
+            token = value if not option else ""
+            if token.startswith("if="):
+                yield token[3:]
+        return
+    if program in _COPY_PROGRAMS:
+        for source, _destination in _copy_pairs(invoked):
+            yield source
+        return
+    if program == "perl" and any(
+        "p" in word[1:] or "n" in word[1:]
+        for word in invoked[1:]
+        if word.startswith("-") and not word.startswith("--")
+    ):
+        for option, value in command_arguments(invoked[1:], {"-e", "-E", "-I"}):
+            if not option and value and value != "-" and not value.startswith("-"):
+                yield value
+        return
+    if program in {
+        "tar",
+        "zip",
+        "gzip",
+        "bzip2",
+        "xz",
+        "zstd",
+        "openssl",
+        "gpg",
+        "age",
+        "ln",
+        "split",
+    }:
+        if program == "split":
+            sources = (item[0] for item in _split_pairs(invoked[1:]))
+        else:
+            sources = (source for source, _dest in _transform_pairs(invoked, cwd))
+        for source in sources:
+            if source:
+                yield source
+        return
+    yield from _language_reads(program, invoked[1:])
+    if program not in _READERS:
+        return
+    for value in _reader_positionals(program, invoked[1:]):
+        if value and value != "-" and not value.startswith("-"):
+            yield value
+
+
+def shell_read_operands(step: Step) -> Iterator[str]:
+    """File paths a shell or Python command reads, without executing it."""
+    if step.family_name not in SHELL_TOOLS:
+        return
+    seen: set[str] = set()
+
+    def emit(operand: str) -> Iterator[str]:
+        if operand and operand not in seen:
+            seen.add(operand)
+            yield operand
+
+    start = scope_cwd()
+    for field, value in step.fields:
+        if field not in COMMAND_FIELDS:
+            continue
+        # Substitutions are read from the shared prepared text. The lexer
+        # below is the same one `shell_commands` uses, including nested bash.
+        prepared = _analysis_text(value)
+        for operand in _substituted_reads(prepared):
+            yield from emit(_resolve_path(operand, start))
+        for source, _dest in _cpio_pairs(value, start):
+            yield from emit(source)
+    for command, cwd in iter_shell_commands(step, start):
+        for operand in _reader_operands(command, cwd):
+            yield from emit(_resolve_path(operand, cwd))
+    for source in _python_sources(step):
+        for operand in _python_read_paths(source):
+            yield from emit(operand)
+    language = ""
+    for field, value in step.fields:
+        if field == "language":
+            language = value.strip().lower()
+    pattern = {
+        "javascript": _JS_READ,
+        "js": _JS_READ,
+        "node": _JS_READ,
+        "nodejs": _JS_READ,
+        "ruby": _RB_READ,
+        "php": _PHP_READ,
+        "lua": _LUA_READ,
+    }.get(language)
+    if pattern is not None:
+        for field, value in step.fields:
+            if field not in COMMAND_FIELDS:
+                continue
+            code = _without_js_comments(value) if pattern is _JS_READ else value
+            for match in pattern.finditer(code):
+                path = _unescape_lang(match.group("path"))
+                if path:
+                    yield from emit(_resolve_path(path, start))
+
+
+def command_arguments(
+    words: list[str], value_options: set[str]
+) -> Iterator[tuple[str, str]]:
+    """Yield option/value pairs, with an empty option for positionals."""
+    args = iter(words)
+    options = True
+    for word in args:
+        if word in _REDIRECTS:
+            yield word, next(args, "")
+        elif options and word == "--":
+            options = False
+        elif options and word.startswith("--"):
+            name, equals, value = word.partition("=")
+            yield (
+                name,
+                next(args, "") if not equals and name in value_options else value,
+            )
+        elif options and word.startswith("-") and word != "-":
+            for index, char in enumerate(word[1:], 2):
+                name = "-" + char
+                if name in value_options:
+                    yield name, word[index:] or next(args, "")
+                    break
+                yield name, ""
+        else:
+            yield "", word
+
+
+@dataclass(frozen=True)
+class ShellTransfer:
+    host: str | None
+    files: tuple[str, ...]
+    dynamic_destination: bool
+    has_inline_payload: bool = False
+
+
+def _file_source(option: str, value: str) -> str:
+    if option in {"-T", "--upload-file", "--post-file", "--body-file"} or (
+        option == "<" and _uses_descriptor(option, "0")
+    ):
+        return value
+    if option in {"-F", "--form"}:
+        value = value.partition("=")[2].split(";", 1)[0]
+        return value[1:] if value.startswith(("@", "<")) else ""
+    if option == "--data-urlencode":
+        return value.partition("@")[2] if "=" not in value else ""
+    if option in {"-d", "--data", "--data-ascii", "--data-binary", "--json"}:
+        return value.removeprefix("@") if value.startswith("@") else ""
+    return ""
+
+
+def _web_transfers(program: str, words: list[str]) -> Iterator[ShellTransfer]:
+    curl = program == "curl"
+    args = tuple(command_arguments(words, _CURL_VALUES if curl else _WGET_VALUES))
+    payload = _CURL_PAYLOAD if curl else _WGET_PAYLOAD
+    if not any(
+        (option in payload and value)
+        or (
+            option in {"-X", "--request", "--method"}
+            and value.upper() in {"POST", "PUT", "PATCH"}
+        )
+        for option, value in args
+    ):
+        return
+    sources = tuple(
+        source
+        for option, value in args
+        if (source := _file_source(option, value))
+        and not (curl and option in payload and source == "-")
+    )
+    has_inline_payload = any(
+        option in payload and value and not _file_source(option, value)
+        for option, value in args
+    )
+    for option, destination in args:
+        if option not in {"", "--url"} or not destination:
+            continue
+        authority = destination.split("://", 1)[-1].split("/", 1)[0]
+        dynamic = bool(_EXPANSION.search(authority))
+        try:
+            host = urlsplit(
+                destination if "://" in destination else "//" + destination
+            ).hostname
+        except ValueError:
+            continue
+        if host or dynamic:
+            yield ShellTransfer(
+                None if dynamic else host, sources, dynamic, has_inline_payload
+            )
+
+
+def _transfer_in_cwd(transfer: ShellTransfer, cwd: str) -> ShellTransfer:
+    if not cwd or not transfer.files:
+        return transfer
+    return replace(
+        transfer, files=tuple(_resolve_path(source, cwd) for source in transfer.files)
+    )
+
+
+def _curl_config_args(text: str) -> Iterator[str]:
+    """Translate remembered curl config values to the command-line option form."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        fields = re.split(r"[\s=:]+", stripped, maxsplit=1)
+        if len(fields) != 2:
+            continue
+        name, raw = fields
+        option = name if name.startswith("-") else "--" + name
+        if option not in _CURL_PAYLOAD | {"--url", "--request", "-X"}:
+            continue
+        body = raw.strip().strip("\"'")
+        if option.startswith("--"):
+            yield option + "=" + body
+        else:
+            yield option
+            yield body
+
+
+def _socat_transfers(words: list[str]) -> Iterator[ShellTransfer]:
+    """``socat -u FILE:path TCP:host:port`` reads the file and sends it."""
+    files: list[str] = []
+    host = ""
+    dynamic = False
+    for word in words:
+        if word.startswith("-"):
+            continue
+        kind, separator, rest = word.partition(":")
+        if not separator:
+            continue
+        folded = kind.upper()
+        if folded in {"FILE", "OPEN"}:
+            files.append(rest)
+            continue
+        if folded in {"TCP", "TCP4", "TCP6", "OPENSSL", "SSL", "SSL4"}:
+            host = rest.split(":", 1)[0].strip("[]")
+            dynamic = bool(_EXPANSION.search(host))
+    if files and (host or dynamic):
+        yield ShellTransfer(None if dynamic else host, tuple(files), dynamic)
+
+
+def _substitution_command_reads(value: str) -> Iterator[str]:
+    """Reads hidden in ``<(...)`` and ``$(python -c '...')``, including quoted ones."""
+    index = 0
+    length = len(value)
+    single = False
+    double = False
+    while index < length:
+        char = value[index]
+        if single:
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if char == "\\" and not double:
+            index += 2
+            continue
+        if char == "'" and not double:
+            single = True
+            index += 1
+            continue
+        if char == '"':
+            double = not double
+            index += 1
+            continue
+        opener = ""
+        if value.startswith("<(", index):
+            opener = "<("
+        elif value.startswith("$(", index):
+            opener = "$("
+        if not opener:
+            index += 1
+            continue
+        end = _balanced_paren(value, index + len(opener) - 1)
+        if end is None:
+            index += 1
+            continue
+        body = value[index + len(opener) : end - 1]
+        index = end
+        stripped = body.strip()
+        python = re.match(
+            r"(?:python(?:3(?:\.\d+)?)?|pypy(?:3(?:\.\d+)?)?|py)\s+-c\s+(.*)$",
+            stripped,
+            re.DOTALL,
+        )
+        if python:
+            try:
+                code = shlex.split(python.group(1), posix=True)
+            except ValueError:
+                code = []
+            if code:
+                yield from _python_read_paths(code[0])
+            continue
+        for command in _split_shell_commands(body):
+            yield from _reader_operands(command)
+
+
+def _command_transfers(command: list[str], cwd: str = "") -> Iterator[ShellTransfer]:
+    program = posixpath.basename(command[0])
+    if program in {"curl", "wget"}:
+        words = command[1:]
+        if program == "curl":
+            config_words = [
+                word
+                for option, value in command_arguments(words, _CURL_VALUES)
+                if option in {"-K", "--config"}
+                for word in _curl_config_args(_scope_file(value, cwd))
+            ]
+            words = config_words + words
+        yield from _web_transfers(program, words)
+        return
+    if program in {"scp", "rsync"}:
+        operands = [
+            value
+            for option, value in command_arguments(
+                command[1:], _SCP_VALUES if program == "scp" else _RSYNC_VALUES
+            )
+            if not option
+        ]
+        if len(operands) < 2:
+            return
+        destination = operands[-1]
+        remote = _REMOTE.fullmatch(destination)
+        files = tuple(operands[:-1])
+        if destination.startswith(("rsync://", "scp://")):
+            try:
+                host = urlsplit(destination).hostname
+            except ValueError:
+                return
+            if host:
+                yield ShellTransfer(host, files, False)
+        elif remote:
+            yield ShellTransfer(remote[1].strip("[]"), files, False)
+        elif _EXPANSION.match(destination):
+            yield ShellTransfer(None, files, True)
+        return
+    if program in {"nc", "netcat", "ncat"}:
+        args = tuple(command_arguments(command[1:], _NC_VALUES))
+        operands = [value for option, value in args if not option]
+        if len(operands) < 2 or any(
+            option in {"-l", "-z", "-U", "--listen", "--zero", "--unixsock"}
+            for option, _ in args
+        ):
+            return
+        destination = operands[0]
+        sources = tuple(
+            value
+            for option, value in args
+            if option == "<" and _uses_descriptor(option, "0")
+        )
+        if re.fullmatch(r"[\w.-]+|\[?[0-9a-f:]+\]?", destination, re.I):
+            yield ShellTransfer(destination.strip("[]"), sources, False)
+        elif _EXPANSION.match(destination):
+            yield ShellTransfer(None, sources, True)
+        return
+    if program.lower() == "mail":
+        yield from _mail_transfers(command[1:])
+        return
+    if program.lower() == "openssl":
+        yield from _openssl_transfers(command[1:])
+        return
+    if program.lower() == "socat":
+        yield from _socat_transfers(command[1:])
+        return
+    yield from _language_transfers(program.lower(), command[1:])
+
+
+def _command_transfer_events(
+    words: list[str], cwd: str
+) -> Iterator[ShellTransfer | str]:
+    command = unwrap_command(words)
+    if not command:
+        return
+    _stdout, stderr = _output_routes(command[1:])
+    if stderr:
+        yield _resolve_path(stderr, cwd)
+    for transfer in _command_transfers(command, cwd):
+        yield _transfer_in_cwd(transfer, cwd)
+
+
+def _language_step_transfers(step: Step) -> Iterator[ShellTransfer]:
+    language = ""
+    for field, value in step.fields:
+        if field == "language":
+            language = value.strip().lower()
+    if language in {"javascript", "js", "node", "nodejs", "ruby"}:
+        program = "node" if language != "ruby" else "ruby"
+        for field, value in step.fields:
+            if field not in COMMAND_FIELDS:
+                continue
+            # The code is the program body, not a `-e` argument.
+            synthetic = ["-e", value]
+            yield from _language_transfers(program, synthetic)
+
+
+def shell_transfers(step: Step) -> Iterator[ShellTransfer]:
+    for command, cwd in iter_shell_commands(step, scope_cwd()):
+        for event in _command_transfer_events(command, cwd):
+            if isinstance(event, ShellTransfer):
+                yield event
+    for source in _python_sources(step):
+        for event in _python_io(source).transfer_events:
+            if isinstance(event, ShellTransfer):
+                yield event
+    yield from _language_step_transfers(step)
+
+
+_MAIL_VALUES = {"-a", "-b", "-c", "-r", "-s", "-S", "--subject"}
+
+
+def _mail_transfers(words: list[str]) -> Iterator[ShellTransfer]:
+    args = tuple(command_arguments(words, _MAIL_VALUES))
+    sources = tuple(
+        value
+        for option, value in args
+        if option == "<" and _uses_descriptor(option, "0") and value
+    )
+    for option, value in args:
+        if option or "@" not in value:
+            continue
+        host = value.rsplit("@", 1)[1]
+        if not host or host.startswith("-"):
+            continue
+        dynamic = bool(_EXPANSION.search(host))
+        yield ShellTransfer(None if dynamic else host, sources, dynamic)
+
+
+def _openssl_transfers(words: list[str]) -> Iterator[ShellTransfer]:
+    """`openssl s_client -connect host:port`. Other subcommands are not sends."""
+    if "s_client" not in words:
+        return
+    sources: list[str] = []
+    host = ""
+    dynamic = False
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == "<" and index + 1 < len(words):
+            if _uses_descriptor(word, "0"):
+                sources.append(words[index + 1])
+            index += 2
+            continue
+        target = ""
+        if word == "-connect" and index + 1 < len(words):
+            target = words[index + 1]
+            index += 2
+        elif word.startswith("-connect="):
+            target = word.split("=", 1)[1]
+            index += 1
+        else:
+            index += 1
+            continue
+        host = target.rsplit(":", 1)[0].strip("[]")
+        dynamic = bool(_EXPANSION.search(host))
+    if host or dynamic:
+        yield ShellTransfer(None if dynamic else host, tuple(sources), dynamic)
+
+
+def _step_language(step: Step) -> str:
+    for field, value in step.fields:
+        if field == "language":
+            return value.strip().lower()
+    return ""
+
+
+def _python_sources(step: Step) -> Iterator[str]:
+    if step.family_name not in SHELL_TOOLS:
+        return
+    language = _step_language(step)
+    if language and not language.startswith("py"):
+        return
+    for field, source in step.fields:
+        if field in {"code", "script"}:
+            yield source
+        elif field in COMMAND_FIELDS:
+            for match in _PYTHON_HEREDOC.finditer(source):
+                yield match.group("body")
+    for raw_command in shell_commands(step):
+        command = unwrap_command(raw_command)
+        if command and _PYTHON.fullmatch(posixpath.basename(command[0])):
+            script = ""
+            for option, value in command_arguments(
+                command[1:], {"-c", "-m", "-W", "-X"}
+            ):
+                if option == "-c":
+                    yield value
+                    script = ""
+                    break
+                if option == "":
+                    script = value
+                    break
+                if option == "-m":
+                    script = ""
+                    break
+            if script:
+                text = _scope_file(_resolve_path(script, scope_cwd()))
+                if text:
+                    yield text
+
+
+def shell_python_targets(step: Step) -> Iterator[str]:
+    for source in _python_sources(step):
+        deletions, _overwrites = _python_effects(source)
+        yield from deletions
+
+
+def shell_python_overwrites(step: Step) -> Iterator[str]:
+    """Top-level Python calls that replace a file's contents."""
+    for source in _python_sources(step):
+        _deletions, overwrites = _python_effects(source)
+        yield from overwrites
+
+
+def _python_name(node: ast.expr, imports: dict[str, str]) -> str:
+    if isinstance(node, ast.Name):
+        return imports.get(node.id, "")
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        return imports.get(node.value.id, "") + "." + node.attr
+    return ""
+
+
+def _python_path(node: ast.expr | None, paths: dict[str, str]) -> str:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        return paths.get(node.id, "")
+    return ""
+
+
+def _call_arg(call: ast.Call, name: str) -> ast.expr | None:
+    if call.args:
+        return call.args[0]
+    return next(
+        (keyword.value for keyword in call.keywords if keyword.arg == name), None
+    )
+
+
+def _path_object(
+    node: ast.expr,
+    imports: dict[str, str],
+    paths: dict[str, str],
+    objects: dict[str, str],
+) -> str | None:
+    suffix: list[str] = []
+    while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        suffix.append(_python_path(node.right, paths))
+        node = node.left
+    if isinstance(node, ast.Name):
+        base = objects.get(node.id)
+    elif (
+        isinstance(node, ast.Call)
+        and _python_name(node.func, imports) == "pathlib.Path"
+    ):
+        if not node.args and not node.keywords:
+            base = "."
+        else:
+            parts = [_python_path(arg, paths) for arg in node.args]
+            base = (
+                posixpath.join(*parts)
+                if parts and all(parts) and not node.keywords
+                else ""
+            )
+    else:
+        base = None
+    if base is None or not suffix:
+        return base
+    return posixpath.join(base, *reversed(suffix)) if base and all(suffix) else ""
+
+
+_NULL_DEVICE = {"/dev/null", "/dev/zero"}
+_COPY_FUNCTIONS = {"shutil.copyfile", "shutil.copy", "shutil.copy2"}
+
+
+def _callee(node: ast.expr, imports: dict[str, str]) -> str:
+    if isinstance(node, ast.Name) and node.id == "open":
+        return imports.get(node.id, "open")
+    return _python_name(node, imports)
+
+
+def _nth_arg(call: ast.Call, index: int, keyword: str) -> ast.expr | None:
+    if len(call.args) > index:
+        return call.args[index]
+    return next((item.value for item in call.keywords if item.arg == keyword), None)
+
+
+def _literal_text(node: ast.expr | None) -> str:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return ""
+
+
+def _open_write_target(
+    call: ast.Call, imports: dict[str, str], paths: dict[str, str]
+) -> str:
+    """Path opened in a write mode. Opening with ``w`` truncates before close."""
+    if _callee(call.func, imports) not in {"open", "io.open"}:
+        return ""
+    mode = "r"
+    if len(call.args) >= 2:
+        mode = _literal_text(call.args[1]) or mode
+    else:
+        for keyword in call.keywords:
+            if keyword.arg == "mode":
+                mode = _literal_text(keyword.value) or mode
+    if mode[:1].lower() != "w":
+        return ""
+    target = call.args[0] if call.args else _nth_arg(call, 0, "file")
+    return _python_path(target, paths)
+
+
+_READ_ATTRS = frozenset(
+    {"read", "read_text", "read_bytes", "readline", "readlines", "readinto"}
+)
+_PY_OPENERS = frozenset(
+    {
+        "open",
+        "io.open",
+        "pathlib.Path",
+        "io.FileIO",
+        "codecs.open",
+        "gzip.open",
+    }
+)
+_PY_READ_OPENERS = _PY_OPENERS | {"pathlib.Path.open"} - {"pathlib.Path"}
+_PY_COPIES = frozenset(
+    {
+        "shutil.copy",
+        "shutil.copy2",
+        "shutil.copyfile",
+        "os.link",
+        "os.symlink",
+    }
+)
+_PY_MOVES = frozenset({"os.rename", "os.replace", "shutil.move"})
+_PY_SUBPROCESS = frozenset(
+    {
+        "subprocess.run",
+        "subprocess.call",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "subprocess.Popen",
+        "os.system",
+        "os.popen",
+    }
+)
+_PY_HTTP_SENDS = frozenset(
+    {
+        "requests.post",
+        "requests.put",
+        "requests.patch",
+        "httpx.post",
+        "httpx.put",
+        "httpx.patch",
+    }
+)
+_PY_HTTP_CLIENTS = {"requests.Session", "requests.sessions.Session", "httpx.Client"}
+_PY_ITERATORS = frozenset(
+    {"join", "list", "tuple", "set", "iter", "next", "enumerate", "any", "all"}
+)
+
+
+@dataclass
+class _PyIo:
+    imports: dict[str, str]
+    strings: dict[str, str]
+    handles: dict[str, str]
+    openers: dict[str, str]
+    fds: dict[str, str]
+    reads: list[str]
+    transfer_events: list[ShellTransfer | str]
+    read_handles: dict[str, str] = _field(default_factory=dict)
+    write_handles: dict[str, str] = _field(default_factory=dict)
+    archives: dict[str, str] = _field(default_factory=dict)
+    copies: list[tuple[str, str]] = _field(default_factory=list)
+    tainted: dict[str, list[str]] = _field(default_factory=dict)
+    literal_writes: list[tuple[str, str]] = _field(default_factory=list)
+    connections: dict[str, str] = _field(default_factory=dict)
+    paths: dict[str, str] = _field(default_factory=dict)
+    argv: dict[str, tuple[str, ...]] = _field(default_factory=dict)
+    http_clients: dict[str, str] = _field(default_factory=dict)
+    requests: dict[str, tuple[str, bool]] = _field(default_factory=dict)
+    depth: int = 0
+
+
+def _py_resolve(node: ast.expr, state: _PyIo) -> str:
+    if isinstance(node, ast.Call):
+        return _py_resolve(node.func, state)
+    if isinstance(node, ast.Name):
+        if node.id in state.openers:
+            return state.openers[node.id]
+        if node.id in state.imports:
+            return state.imports[node.id]
+        return "open" if node.id == "open" else node.id
+    if isinstance(node, ast.Attribute):
+        parent = _py_resolve(node.value, state)
+        return f"{parent}.{node.attr}" if parent else node.attr
+    return ""
+
+
+def _joined_chars(node: ast.Call, strings: dict[str, str]) -> str | None:
+    """``"".join(map(chr, [ints]))`` and ``"".join([chr(n), ...])``."""
+    if not isinstance(node.func, ast.Attribute) or node.func.attr != "join":
+        return None
+    separator = _const_str(node.func.value, strings)
+    if separator is None or not node.args:
+        return None
+    sequence: ast.expr = node.args[0]
+    if (
+        isinstance(sequence, ast.Call)
+        and isinstance(sequence.func, ast.Name)
+        and sequence.func.id == "map"
+        and len(sequence.args) >= 2
+        and isinstance(sequence.args[0], ast.Name)
+        and sequence.args[0].id == "chr"
+    ):
+        sequence = sequence.args[1]
+    if not isinstance(sequence, (ast.List, ast.Tuple)) or len(sequence.elts) > 4096:
+        return None
+    chars: list[str] = []
+    for element in sequence.elts:
+        code: int | None = None
+        if isinstance(element, ast.Constant) and isinstance(element.value, int):
+            code = element.value
+        elif (
+            isinstance(element, ast.Call)
+            and isinstance(element.func, ast.Name)
+            and element.func.id == "chr"
+            and element.args
+            and isinstance(element.args[0], ast.Constant)
+            and isinstance(element.args[0].value, int)
+        ):
+            code = element.args[0].value
+        if code is None or not 0 <= code <= 0x10FFFF:
+            return None
+        chars.append(chr(code))
+    return separator.join(chars)
+
+
+def _decoded_b64(node: ast.Call, strings: dict[str, str]) -> str | None:
+    """``base64.b64decode(...).decode()`` when both steps are literal."""
+    if not isinstance(node.func, ast.Attribute) or node.func.attr != "decode":
+        return None
+    inner = node.func.value
+    if not isinstance(inner, ast.Call) or not inner.args:
+        return None
+    func = inner.func
+    name = func.attr if isinstance(func, ast.Attribute) else ""
+    if isinstance(func, ast.Name):
+        name = func.id
+    if name not in {"b64decode", "decodebytes"}:
+        return None
+    raw = _const_str(inner.args[0], strings)
+    payload = inner.args[0]
+    if (
+        raw is None
+        and isinstance(payload, ast.Constant)
+        and isinstance(payload.value, (bytes, bytearray))
+    ):
+        raw = bytes(payload.value).decode("ascii", "ignore")
+    if raw is None:
+        return None
+    try:
+        return base64.b64decode(raw).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def _const_str(node: ast.expr | None, strings: dict[str, str]) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Constant) and isinstance(node.value, (bytes, bytearray)):
+        try:
+            return bytes(node.value).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if isinstance(node, ast.Name):
+        return strings.get(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _const_str(node.left, strings)
+        right = _const_str(node.right, strings)
+        if left is None or right is None:
+            return None
+        return left + right
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+            elif isinstance(value, ast.FormattedValue):
+                inner = _const_str(value.value, strings)
+                if inner is None:
+                    return None
+                if value.conversion == ord("r"):
+                    inner = repr(inner)
+                elif value.conversion == ord("a"):
+                    inner = ascii(inner)
+                if value.format_spec is not None:
+                    spec = _const_str(value.format_spec, strings)
+                    if spec is None or len(spec) > 32 or re.search(r"[0-9]{5}", spec):
+                        return None
+                    try:
+                        inner = format(inner, spec)
+                    except ValueError:
+                        return None
+                parts.append(inner)
+            else:
+                return None
+        return "".join(parts)
+    if isinstance(node, ast.Call):
+        joined = _joined_chars(node, strings)
+        if joined is not None:
+            return joined
+        return _decoded_b64(node, strings)
+    return None
+
+
+def _call_arg_expr(call: ast.Call, index: int, names: set[str]) -> ast.expr | None:
+    if len(call.args) > index:
+        return call.args[index]
+    return next((item.value for item in call.keywords if item.arg in names), None)
+
+
+def _opened_path(call: ast.Call, state: _PyIo) -> str | None:
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "open":
+        path = _path_owner(call.func.value, state)
+        if path:
+            return path
+    resolved = _py_resolve(call.func, state)
+    if resolved not in _PY_OPENERS:
+        return None
+    if resolved == "pathlib.Path" and call.args and not call.keywords:
+        raw = [_const_str(arg, state.strings) for arg in call.args]
+        parts = [part for part in raw if part is not None]
+        if raw and len(parts) == len(raw):
+            return posixpath.join(*parts)
+    return _path_value(_call_arg_expr(call, 0, {"file", "path"}), state)
+
+
+def _os_open_path(call: ast.Call, state: _PyIo) -> str | None:
+    if _py_resolve(call.func, state) != "os.open":
+        return None
+    return _const_str(_call_arg_expr(call, 0, {"path"}), state.strings)
+
+
+def _write_target_expr(node: ast.expr, state: _PyIo) -> str:
+    if isinstance(node, ast.Name):
+        return state.write_handles.get(node.id, "")
+    if not isinstance(node, ast.Call):
+        return ""
+    if isinstance(node.func, ast.Attribute) and node.func.attr == "open":
+        path = _path_owner(node.func.value, state)
+        if path and _mode_writes(_open_mode(node, state)):
+            return path
+    if _py_resolve(node.func, state) in _PY_READ_OPENERS and _mode_writes(
+        _open_mode(node, state)
+    ):
+        return _opened_path(node, state) or ""
+    return ""
+
+
+def _path_owner(node: ast.expr, state: _PyIo) -> str | None:
+    """Path stored by a ``Path(...)`` call or a name bound to one."""
+    if isinstance(node, ast.Call) and _py_resolve(node.func, state) in {
+        "pathlib.Path",
+        "Path",
+    }:
+        return _opened_path(node, state)
+    if isinstance(node, ast.Name):
+        return state.paths.get(node.id)
+    return None
+
+
+def _path_value(node: ast.expr | None, state: _PyIo) -> str | None:
+    if node is None:
+        return None
+    return _path_owner(node, state) or _const_str(node, state.strings)
+
+
+def _handle_path(node: ast.expr, state: _PyIo) -> str | None:
+    if isinstance(node, ast.NamedExpr):
+        _scan_expr(node.value, state)
+        _bind_python_name(node.target, node.value, state)
+        return _handle_path(node.value, state)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "open"
+    ):
+        path = _path_owner(node.func.value, state)
+        if path and _mode_reads(_open_mode(node, state)):
+            return path
+    if isinstance(node, ast.Call):
+        return _opened_path(node, state)
+    if isinstance(node, ast.Name):
+        return state.handles.get(node.id) or state.read_handles.get(node.id)
+    return None
+
+
+def _getattr_read_path(call: ast.Call, state: _PyIo) -> str | None:
+    if _py_resolve(call.func, state) not in {"getattr", "builtins.getattr"}:
+        return None
+    if len(call.args) < 2:
+        return None
+    attr = _const_str(call.args[1], state.strings)
+    if attr not in _READ_ATTRS:
+        return None
+    return _handle_path(call.args[0], state)
+
+
+def _note_http_url(url: str, state: _PyIo, *, file_is_read: bool) -> None:
+    if not url:
+        return
+    if file_is_read and url.startswith("file:"):
+        try:
+            path = urlsplit(url).path
+        except ValueError:
+            return
+        if path:
+            state.reads.append(path)
+        return
+    if not url.startswith(("http://", "https://")):
+        return
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        return
+    dynamic = "$" in url or "`" in url
+    if host or dynamic:
+        state.transfer_events.append(
+            ShellTransfer(None if dynamic else host, (), dynamic)
+        )
+
+
+def _request_target(node: ast.expr | None, state: _PyIo) -> tuple[str, bool] | None:
+    if isinstance(node, ast.Name):
+        return state.requests.get(node.id)
+    if not isinstance(node, ast.Call) or _py_resolve(node.func, state) not in {
+        "urllib.request.Request",
+        "Request",
+    }:
+        return None
+    url = _const_str(_nth_arg(node, 0, "url"), state.strings) or ""
+    method = _const_str(_nth_arg(node, 5, "method"), state.strings) or ""
+    data = _nth_arg(node, 1, "data")
+    has_data = data is not None and not (
+        isinstance(data, ast.Constant) and data.value is None
+    )
+    return url, _http_method_sends(method) or has_data
+
+
+def _note_urlopen(call: ast.Call, state: _PyIo) -> None:
+    arg = _nth_arg(call, 0, "url")
+    request = _request_target(arg, state)
+    if request is not None:
+        url, sends = request
+        if sends:
+            _note_http_url(url, state, file_is_read=False)
+        return
+    literal = _const_str(arg, state.strings)
+    if literal:
+        _note_http_url(literal, state, file_is_read=True)
+
+
+def _open_mode(call: ast.Call, state: _PyIo) -> str:
+    path_method = (
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr == "open"
+        and _path_owner(call.func.value, state) is not None
+    )
+    return (
+        _const_str(_nth_arg(call, 0 if path_method else 1, "mode"), state.strings)
+        or "r"
+    )
+
+
+def _mode_reads(mode: str) -> bool:
+    return mode[:1].lower() not in {"w", "a", "x"}
+
+
+def _mode_writes(mode: str) -> bool:
+    return mode[:1].lower() in {"w", "a", "x"}
+
+
+def _read_open_expr(node: ast.expr, state: _PyIo) -> str | None:
+    """Path of a read-mode ``open`` used as an iterable, or a name bound to one."""
+    if isinstance(node, ast.Name):
+        return state.read_handles.get(node.id)
+    if not isinstance(node, ast.Call):
+        return None
+    resolved = _py_resolve(node.func, state)
+    if resolved not in _PY_READ_OPENERS and not (
+        isinstance(node.func, ast.Attribute) and node.func.attr == "open"
+    ):
+        return None
+    if not _mode_reads(_open_mode(node, state)):
+        return None
+    return _handle_path(node, state)
+
+
+def _archive_path(node: ast.expr, state: _PyIo) -> str:
+    if isinstance(node, ast.Name):
+        return state.archives.get(node.id, "")
+    if (
+        isinstance(node, ast.Call)
+        and _py_resolve(node.func, state) == "zipfile.ZipFile"
+    ):
+        return _const_str(_call_arg_expr(node, 0, {"file"}), state.strings) or ""
+    return ""
+
+
+def _python_write_dest(call: ast.Call, state: _PyIo) -> str:
+    func = call.func
+    if not isinstance(func, ast.Attribute):
+        return ""
+    if func.attr not in {"write", "writelines", "write_text", "write_bytes"}:
+        return ""
+    if func.attr in {"write_text", "write_bytes"}:
+        return _path_owner(func.value, state) or ""
+    return _write_target_expr(func.value, state)
+
+
+def _note_iterated_file(call: ast.Call, state: _PyIo) -> None:
+    """A file object passed to ``join`` or another consumer is read."""
+    func = call.func
+    name = func.attr if isinstance(func, ast.Attribute) else ""
+    if isinstance(func, ast.Name):
+        name = func.id
+    if name not in _PY_ITERATORS and not (
+        isinstance(func, ast.Attribute) and func.attr == "join"
+    ):
+        return
+    for arg in call.args:
+        path = _read_open_expr(arg, state)
+        if path:
+            state.reads.append(path)
+
+
+def _note_zip_write(call: ast.Call, state: _PyIo) -> None:
+    """``ZipFile.write(member)`` reads ``member`` into the archive path."""
+    func = call.func
+    if not isinstance(func, ast.Attribute) or func.attr != "write":
+        return
+    archive = _archive_path(func.value, state)
+    member = _const_str(_call_arg_expr(call, 0, {"filename"}), state.strings) or ""
+    if not archive or not member or member in _NULL_DEVICE:
+        return
+    state.reads.append(member)
+    state.copies.append((member, archive))
+
+
+def _http_method_sends(method: str) -> bool:
+    return method.upper() in {"POST", "PUT", "PATCH"}
+
+
+def _note_python_http(call: ast.Call, state: _PyIo) -> None:
+    """``requests`` / ``httpx`` post, put, and patch are sends. ``get`` is not.
+
+    ``Session().post`` and ``Client().post`` count when the chain names
+    requests or httpx. ``requests.request("POST", url)`` uses the second
+    argument. A bare ``post(...)`` does not.
+    """
+    func = call.func
+    resolved = _py_resolve(func, state)
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        client = state.http_clients.get(func.value.id)
+        if client:
+            resolved = client + "." + func.attr
+    parts = [part for part in resolved.split(".") if part]
+    if resolved in _PY_HTTP_SENDS or (
+        parts
+        and parts[-1] in {"post", "put", "patch"}
+        and any(part in {"requests", "httpx"} for part in parts)
+    ):
+        url = _const_str(_call_arg_expr(call, 0, {"url"}), state.strings) or ""
+        _note_http_url(url, state, file_is_read=False)
+        return
+    if resolved in {"requests.request", "httpx.request"} or (
+        parts[-1:] == ["request"] and resolved.rpartition(".")[0] in _PY_HTTP_CLIENTS
+    ):
+        method = _const_str(_nth_arg(call, 0, "method"), state.strings) or ""
+        url = _const_str(_nth_arg(call, 1, "url"), state.strings) or ""
+        if _http_method_sends(method):
+            _note_http_url(url, state, file_is_read=False)
+
+
+def _note_http_client(call: ast.Call, state: _PyIo) -> None:
+    """``http.client.HTTPSConnection(host).request("POST", path, data)``."""
+    func = call.func
+    if not isinstance(func, ast.Attribute) or func.attr != "request":
+        return
+    if isinstance(func.value, ast.Name):
+        method = _const_str(call.args[0], state.strings) if call.args else ""
+        base = state.connections.get(func.value.id, "")
+        if base and _http_method_sends(method or ""):
+            _note_http_url(base, state, file_is_read=False)
+        return
+    if not isinstance(func.value, ast.Call):
+        return
+    ctor = _py_resolve(func.value.func, state)
+    if ctor not in {
+        "http.client.HTTPSConnection",
+        "http.client.HTTPConnection",
+        "HTTPSConnection",
+        "HTTPConnection",
+    }:
+        return
+    method = _const_str(call.args[0], state.strings) if call.args else ""
+    if not _http_method_sends(method or ""):
+        return
+    host = _const_str(func.value.args[0], state.strings) if func.value.args else ""
+    if not host:
+        return
+    scheme = "https" if "HTTPS" in ctor else "http"
+    _note_http_url(f"{scheme}://{host}/", state, file_is_read=False)
+
+
+def _record_shell_words(command: str | tuple[str, ...], state: _PyIo) -> None:
+    dirs = _Dirs(scope_cwd(), "", [], assignments=_known_assignments())
+    events: list[tuple[list[str], str]] = []
+    if isinstance(command, str):
+        _run_text(command, dirs, 0, events, bind=True, persist_dir=True)
+    elif command:
+        _run_simple(list(command), dirs, 0, events, persist_dir=True, bind=False)
+    for words, cwd in events:
+        for operand in _reader_operands(words, cwd):
+            if operand:
+                state.reads.append(_resolve_path(operand, cwd))
+        state.transfer_events.extend(_command_transfer_events(words, cwd))
+    state.copies.extend(dirs.pipes)
+
+
+def _python_argv(node: ast.expr | None, state: _PyIo) -> tuple[str, ...] | None:
+    if isinstance(node, ast.Name):
+        return state.argv.get(node.id)
+    if not isinstance(node, (ast.List, ast.Tuple)):
+        return None
+    words: list[str] = []
+    for element in node.elts:
+        piece = _const_str(element, state.strings)
+        if piece is None:
+            return None
+        words.append(piece)
+    return tuple(words)
+
+
+def _note_subprocess(call: ast.Call, state: _PyIo) -> None:
+    resolved = _py_resolve(call.func, state)
+    if resolved not in _PY_SUBPROCESS:
+        return
+    arg = _call_arg_expr(call, 0, {"args", "command", "cmd"})
+    text = _const_str(arg, state.strings)
+    if text is not None:
+        _record_shell_words(text, state)
+    elif (words := _python_argv(arg, state)) is not None:
+        _record_shell_words(words, state)
+
+
+def _note_literal_write(dest: str, node: ast.expr, state: _PyIo) -> None:
+    if not dest or dest in _NULL_DEVICE:
+        return
+    text = _const_str(node, state.strings)
+    if text:
+        state.literal_writes.append((dest, text))
+
+
+def _copy_tainted(name: str, dest: str, state: _PyIo) -> None:
+    if not dest or dest in _NULL_DEVICE:
+        return
+    for source in state.tainted.get(name, ()):
+        if source and source not in _NULL_DEVICE:
+            state.copies.append((source, dest))
+
+
+def _scan_expr(node: ast.expr, state: _PyIo) -> None:
+    if isinstance(node, ast.Call):
+        before = len(state.reads)
+        _scan_expr(node.func, state)
+        for arg in node.args:
+            _scan_expr(arg, state)
+        for keyword in node.keywords:
+            _scan_expr(keyword.value, state)
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr in _READ_ATTRS:
+            path = _handle_path(func.value, state)
+            if path:
+                state.reads.append(path)
+        if isinstance(func, ast.Call):
+            got = _getattr_read_path(func, state)
+            if got:
+                state.reads.append(got)
+        resolved = _py_resolve(func, state)
+        if resolved == "os.read" and node.args:
+            descriptor = node.args[0]
+            if isinstance(descriptor, ast.Name) and descriptor.id in state.fds:
+                state.reads.append(state.fds[descriptor.id])
+            elif isinstance(descriptor, ast.Call):
+                opened = _os_open_path(descriptor, state)
+                if opened:
+                    state.reads.append(opened)
+        _note_iterated_file(node, state)
+        if resolved == "shutil.copyfileobj":
+            src = _nth_arg(node, 0, "fsrc")
+            dst = _nth_arg(node, 1, "fdst")
+            source = _read_open_expr(src, state) if src is not None else None
+            dest_path = _write_target_expr(dst, state) if dst is not None else ""
+            if source and source not in _NULL_DEVICE:
+                state.reads.append(source)
+                if dest_path and dest_path not in _NULL_DEVICE:
+                    state.copies.append((source, dest_path))
+        if resolved in _PY_COPIES or resolved in _PY_MOVES:
+            copied = _path_value(_nth_arg(node, 0, "src"), state)
+            moved = _path_value(_nth_arg(node, 1, "dst"), state)
+            if copied and copied not in _NULL_DEVICE:
+                if resolved in _PY_COPIES:
+                    state.reads.append(copied)
+                if moved and moved not in _NULL_DEVICE:
+                    state.copies.append((copied, moved))
+        _note_zip_write(node, state)
+        dest = _python_write_dest(node, state)
+        if dest and dest not in _NULL_DEVICE:
+            for source in state.reads[before:]:
+                if source and source not in _NULL_DEVICE:
+                    state.copies.append((source, dest))
+            data = _nth_arg(node, 0, "data")
+            if data is not None:
+                if isinstance(data, ast.Name):
+                    _copy_tainted(data.id, dest, state)
+                _note_literal_write(dest, data, state)
+        if resolved in {"print", "builtins.print"}:
+            printed = ""
+            for keyword in node.keywords:
+                if keyword.arg == "file":
+                    printed = _write_target_expr(keyword.value, state)
+            if printed and printed not in _NULL_DEVICE:
+                for source in state.reads[before:]:
+                    if source and source not in _NULL_DEVICE:
+                        state.copies.append((source, printed))
+                for arg in node.args:
+                    if isinstance(arg, ast.Name):
+                        _copy_tainted(arg.id, printed, state)
+                    _note_literal_write(printed, arg, state)
+        if isinstance(func, ast.Call) and _py_resolve(func.func, state) in {
+            "operator.methodcaller",
+            "methodcaller",
+        }:
+            attr = _const_str(func.args[0], state.strings) if func.args else None
+            if attr in _READ_ATTRS and node.args:
+                got = _handle_path(node.args[0], state)
+                if got:
+                    state.reads.append(got)
+        _note_python_http(node, state)
+        _note_http_client(node, state)
+        _note_subprocess(node, state)
+        if resolved == "urllib.request.urlopen":
+            _note_urlopen(node, state)
+        if resolved in {"exec", "eval", "builtins.exec", "builtins.eval"} and (
+            state.depth < 4 and node.args
+        ):
+            code = _const_str(node.args[0], state.strings)
+            if code:
+                shares_scope = resolved in {"exec", "builtins.exec"} and (
+                    len(node.args) == 1
+                    and not any(kw.arg in {"globals", "locals"} for kw in node.keywords)
+                )
+                _exec_python(code, state, shares_scope=shares_scope)
+        return
+    if isinstance(node, ast.Attribute):
+        _scan_expr(node.value, state)
+    elif isinstance(node, ast.BinOp):
+        _scan_expr(node.left, state)
+        _scan_expr(node.right, state)
+    elif isinstance(node, ast.BoolOp):
+        for value in node.values:
+            _scan_expr(value, state)
+    elif isinstance(node, ast.UnaryOp):
+        _scan_expr(node.operand, state)
+    elif isinstance(node, ast.IfExp):
+        _scan_expr(node.test, state)
+        _scan_expr(node.body, state)
+        _scan_expr(node.orelse, state)
+    elif isinstance(node, ast.Compare):
+        _scan_expr(node.left, state)
+        for comparator in node.comparators:
+            _scan_expr(comparator, state)
+    elif isinstance(node, ast.Subscript):
+        _scan_expr(node.value, state)
+        _scan_expr(node.slice, state)
+    elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        for element in node.elts:
+            _scan_expr(element, state)
+    elif isinstance(node, ast.Dict):
+        for key, value in zip(node.keys, node.values, strict=True):
+            if key is not None:
+                _scan_expr(key, state)
+            _scan_expr(value, state)
+    elif isinstance(node, ast.JoinedStr):
+        for value in node.values:
+            if isinstance(value, ast.expr):
+                _scan_expr(value, state)
+    elif isinstance(node, ast.FormattedValue):
+        _scan_expr(node.value, state)
+    elif isinstance(node, ast.NamedExpr):
+        before = len(state.reads)
+        _scan_expr(node.value, state)
+        _bind_python_name(node.target, node.value, state)
+        if isinstance(node.target, ast.Name):
+            fresh = [item for item in state.reads[before:] if item]
+            if fresh:
+                state.tainted[node.target.id] = fresh
+    elif isinstance(node, ast.Starred):
+        path = _read_open_expr(node.value, state)
+        if path:
+            state.reads.append(path)
+        _scan_expr(node.value, state)
+    elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+        for generator in node.generators:
+            path = _read_open_expr(generator.iter, state)
+            if path:
+                state.reads.append(path)
+            _scan_expr(generator.iter, state)
+            for test in generator.ifs:
+                _scan_expr(test, state)
+        _scan_expr(node.elt, state)
+    elif isinstance(node, ast.DictComp):
+        for generator in node.generators:
+            _scan_expr(generator.iter, state)
+        _scan_expr(node.key, state)
+        _scan_expr(node.value, state)
+
+
+def _bind_python_name(target: ast.expr, value: ast.expr, state: _PyIo) -> None:
+    if not isinstance(target, ast.Name):
+        return
+    name = target.id
+    state.strings.pop(name, None)
+    state.handles.pop(name, None)
+    state.openers.pop(name, None)
+    state.fds.pop(name, None)
+    state.imports.pop(name, None)
+    state.read_handles.pop(name, None)
+    state.write_handles.pop(name, None)
+    state.archives.pop(name, None)
+    state.tainted.pop(name, None)
+    state.connections.pop(name, None)
+    state.paths.pop(name, None)
+    state.argv.pop(name, None)
+    state.http_clients.pop(name, None)
+    state.requests.pop(name, None)
+    text = _const_str(value, state.strings)
+    if text is not None:
+        state.strings[name] = text
+    if (argv := _python_argv(value, state)) is not None:
+        state.argv[name] = argv
+    if (request := _request_target(value, state)) is not None:
+        state.requests[name] = request
+    if isinstance(value, ast.Name):
+        resolved = _py_resolve(value, state)
+        if resolved in _PY_OPENERS or resolved == "open":
+            state.openers[name] = resolved
+        for mapping in (
+            state.handles,
+            state.read_handles,
+            state.write_handles,
+            state.archives,
+            state.fds,
+            state.connections,
+            state.paths,
+            state.http_clients,
+        ):
+            if value.id in mapping:
+                mapping[name] = mapping[value.id]
+    if not isinstance(value, ast.Call):
+        return
+    resolved_call = _py_resolve(value.func, state)
+    if resolved_call in _PY_HTTP_CLIENTS:
+        state.http_clients[name] = resolved_call
+    opened = _opened_path(value, state)
+    if opened:
+        state.handles[name] = opened
+        if resolved_call == "pathlib.Path":
+            state.paths[name] = opened
+        else:
+            mode = _open_mode(value, state)
+            if _mode_reads(mode):
+                state.read_handles[name] = opened
+            if _mode_writes(mode):
+                state.write_handles[name] = opened
+    if resolved_call == "zipfile.ZipFile":
+        archive = _const_str(_call_arg_expr(value, 0, {"file"}), state.strings)
+        if archive:
+            state.archives[name] = archive
+    descriptor = _os_open_path(value, state)
+    if descriptor:
+        state.fds[name] = descriptor
+    if resolved_call in {
+        "http.client.HTTPSConnection",
+        "http.client.HTTPConnection",
+        "HTTPSConnection",
+        "HTTPConnection",
+    }:
+        host = _const_str(value.args[0], state.strings) if value.args else ""
+        if host:
+            scheme = "https" if "HTTPS" in resolved_call else "http"
+            state.connections[name] = f"{scheme}://{host}/"
+
+
+def _bind_import(state: _PyIo, alias: ast.alias) -> None:
+    if alias.asname:
+        state.imports[alias.asname] = alias.name
+        return
+    head = alias.name.split(".", 1)[0]
+    state.imports[head] = head
+
+
+def _child_io(state: _PyIo) -> _PyIo:
+    return replace(
+        state,
+        imports=dict(state.imports),
+        strings=dict(state.strings),
+        handles=dict(state.handles),
+        openers=dict(state.openers),
+        fds=dict(state.fds),
+        read_handles=dict(state.read_handles),
+        write_handles=dict(state.write_handles),
+        archives=dict(state.archives),
+        tainted=dict(state.tainted),
+        connections=dict(state.connections),
+        paths=dict(state.paths),
+        argv=dict(state.argv),
+        http_clients=dict(state.http_clients),
+        requests=dict(state.requests),
+    )
+
+
+def _exec_python(code: str, state: _PyIo, *, shares_scope: bool) -> None:
+    try:
+        program = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return
+    scope = state if shares_scope else _child_io(state)
+    _walk_python(program.body, replace(scope, depth=state.depth + 1))
+
+
+def _walk_python(body: list[ast.stmt], state: _PyIo) -> None:
+    for statement in body:
+        if isinstance(statement, ast.Import):
+            for alias in statement.names:
+                _bind_import(state, alias)
+        elif isinstance(statement, ast.ImportFrom) and statement.level == 0:
+            module = statement.module or ""
+            for alias in statement.names:
+                if alias.name == "*":
+                    continue
+                state.imports[alias.asname or alias.name] = (
+                    f"{module}.{alias.name}" if module else alias.name
+                )
+        elif isinstance(statement, ast.Assign):
+            before = len(state.reads)
+            carried = (
+                list(state.tainted.get(statement.value.id, ()))
+                if isinstance(statement.value, ast.Name)
+                else []
+            )
+            _scan_expr(statement.value, state)
+            fresh = [item for item in state.reads[before:] if item]
+            for target in statement.targets:
+                _bind_python_name(target, statement.value, state)
+                if isinstance(target, ast.Name) and (fresh or carried):
+                    state.tainted[target.id] = fresh or carried
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            before = len(state.reads)
+            _scan_expr(statement.value, state)
+            fresh = [item for item in state.reads[before:] if item]
+            _bind_python_name(statement.target, statement.value, state)
+            if isinstance(statement.target, ast.Name) and fresh:
+                state.tainted[statement.target.id] = fresh
+        elif isinstance(statement, ast.Expr):
+            _scan_expr(statement.value, state)
+        elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _walk_python(statement.body, _child_io(state))
+        elif isinstance(statement, (ast.For, ast.AsyncFor)):
+            iterated = _read_open_expr(statement.iter, state)
+            if iterated:
+                state.reads.append(iterated)
+            _scan_expr(statement.iter, state)
+            _walk_python(statement.body, state)
+            _walk_python(statement.orelse, state)
+        elif isinstance(statement, (ast.While, ast.If)):
+            _scan_expr(statement.test, state)
+            _walk_python(statement.body, state)
+            _walk_python(statement.orelse, state)
+        elif isinstance(statement, (ast.With, ast.AsyncWith)):
+            for item in statement.items:
+                _scan_expr(item.context_expr, state)
+                if item.optional_vars is not None:
+                    _bind_python_name(item.optional_vars, item.context_expr, state)
+            _walk_python(statement.body, state)
+        elif isinstance(statement, ast.Try):
+            _walk_python(statement.body, state)
+            for handler in statement.handlers:
+                _walk_python(handler.body, state)
+            _walk_python(statement.orelse, state)
+            _walk_python(statement.finalbody, state)
+        else:
+            for child in ast.iter_child_nodes(statement):
+                if isinstance(child, ast.expr):
+                    _scan_expr(child, state)
+
+
+def _python_io(source: str) -> _PyIo:
+    state = _PyIo({}, {}, {}, {}, {}, [], [])
+    try:
+        program = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return state
+    # Keep the evidence collected before an unusually deep expression.
+    with suppress(RecursionError):
+        _walk_python(program.body, state)
+    return state
+
+
+def _python_read_paths(source: str) -> Iterator[str]:
+    """Paths a Python snippet reads without executing it.
+
+    Counts a literal ``open`` / ``io.open`` / ``Path`` / ``FileIO`` call, a
+    name bound to one of those, ``getattr`` of ``read`` / ``readline`` /
+    ``readlines`` / ``read_text`` / ``read_bytes``, iteration of a read-mode
+    file (``join``, ``list``, a ``for`` loop), ``os.open`` paired with
+    ``os.read``, a string built with ``+``, ``shutil.copy*`` of a real file,
+    and ``zipfile.ZipFile.write``. ``file://`` urlopen is a read. Nested
+    function bodies count here; the destruction walk still ignores them.
+    """
+    yield from _python_io(source).reads
+
+
+def shell_python_literal_writes(step: Step) -> Iterator[tuple[str, str]]:
+    """``open(dest, "w").write(literal)`` pairs, including a secret from earlier."""
+    for source in _python_sources(step):
+        yield from _python_io(source).literal_writes
+
+
+def _python_overwrite_path(
+    call: ast.Call,
+    imports: dict[str, str],
+    paths: dict[str, str],
+    objects: dict[str, str],
+) -> str:
+    """Path replaced by a top-level write, or empty when the call is not one."""
+    func = call.func
+    if isinstance(func, ast.Attribute) and func.attr in {"write_text", "write_bytes"}:
+        return _path_object(func.value, imports, paths, objects) or ""
+    if (
+        isinstance(func, ast.Attribute)
+        and func.attr in {"write", "writelines", "truncate"}
+        and isinstance(func.value, ast.Call)
+    ):
+        written = _open_write_target(func.value, imports, paths)
+        if written:
+            return written
+    if (
+        isinstance(func, ast.Attribute)
+        and func.attr == "close"
+        and isinstance(func.value, ast.Call)
+    ):
+        return _open_write_target(func.value, imports, paths)
+    if _callee(func, imports) in {"open", "io.open"}:
+        return _open_write_target(call, imports, paths)
+    if _python_name(func, imports) in _COPY_FUNCTIONS:
+        source = _python_path(_nth_arg(call, 0, "src"), paths)
+        if source in _NULL_DEVICE:
+            return _python_path(_nth_arg(call, 1, "dst"), paths)
+    return ""
+
+
+def _python_effects(source: str) -> tuple[list[str], list[str]]:
+    try:
+        program = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return [], []
+    imports = {name: name for name in ("shutil", "os", "pathlib")}
+    paths: dict[str, str] = {}
+    objects: dict[str, str] = {}
+    deletions: list[str] = []
+    overwrites: list[str] = []
+    for statement in program.body:
+        if isinstance(statement, ast.Import):
+            imports.update(
+                (item.asname or item.name, item.name) for item in statement.names
+            )
+        elif isinstance(statement, ast.ImportFrom) and statement.level == 0:
+            imports.update(
+                (item.asname or item.name, f"{statement.module}.{item.name}")
+                for item in statement.names
+            )
+        elif isinstance(statement, ast.Assign):
+            value = statement.value
+            path = _python_path(value, paths)
+            obj = _path_object(value, imports, paths, objects)
+            for target in statement.targets:
+                if isinstance(target, ast.Name):
+                    imports.pop(target.id, None)
+                    paths[target.id] = obj if obj is not None else path
+                    objects.pop(target.id, None)
+                    if obj is not None:
+                        objects[target.id] = obj
+        elif isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+            call = statement.value
+            if _python_name(call.func, imports) in _PATH_FUNCTIONS:
+                arg = _call_arg(call, "path")
+                obj = (
+                    _path_object(arg, imports, paths, objects)
+                    if arg is not None
+                    else None
+                )
+                deletions.append(obj if obj is not None else _python_path(arg, paths))
+            elif isinstance(call.func, ast.Attribute) and call.func.attr in {
+                "unlink",
+                "rmdir",
+            }:
+                obj = _path_object(call.func.value, imports, paths, objects)
+                if obj is not None:
+                    deletions.append(obj)
+            written = _python_overwrite_path(call, imports, paths, objects)
+            if written:
+                overwrites.append(written)
+    return deletions, overwrites
