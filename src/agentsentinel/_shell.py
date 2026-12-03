@@ -144,7 +144,10 @@ _ENV_WRAPPERS = frozenset(
 )
 _SHELLS = frozenset({"ash", "bash", "dash", "ksh", "sh", "zsh"})
 _LIST_END = frozenset({";", "\n", "&", "&&", "||"})
-_WORD_STOP = _LIST_END | frozenset({"|", "(", ")"})
+_PIPES = frozenset({"|", "|&"})
+_WORD_STOP = _LIST_END | _PIPES | frozenset({"(", ")"})
+_DIRECTORY_COMMANDS = frozenset({"cd", "pushd", "popd"})
+_HYBRID_SCRIPT_HEADS = _READERS | _DIRECTORY_COMMANDS | {"command"}
 _COPY_PROGRAMS = frozenset({"cp", "mv", "install", "rsync"})
 _READ_NAMES = "cat|head|tail|type|base64|nl|od|xxd|strings|less|more|bat|tac"
 # Backticks are command substitution. A path prefix (`/bin/cat`) and a
@@ -262,7 +265,14 @@ class _Piece:
 
     kind: str
     words: list[str]
-    body: list[tuple[str, list["_Piece"]]] = _field(default_factory=list)
+    body: list[tuple[str, "_Pipeline"]] = _field(default_factory=list)
+    pipe_stderr: bool = False
+
+
+@dataclass
+class _Pipeline:
+    pieces: list[_Piece]
+    negated: bool
 
 
 class _DescriptorRedirect(str):
@@ -595,6 +605,8 @@ def _protect_shell_literals(
     while marker in text:
         marker += "_"
     protected = {char: f"{marker}{index}\0" for index, char in enumerate("$=;&|()<>\n")}
+    if group_braces:
+        protected["!"] = f"{marker}bang\0"
     braces = {char: f"{marker}brace{char}\0" for char in "{}"} if group_braces else {}
     literals = {value: key for key, value in (protected | braces).items()}
     parts: list[str] = []
@@ -607,7 +619,8 @@ def _protect_shell_literals(
             end = text.find("\n", index)
             if end == -1:
                 end = len(text)
-            parts.append(text[index:end])
+            # The execution parser needs the newline as a list separator.
+            parts.append(" " if group_braces and word_start else text[index:end])
             index = end
             continue
         if char == "\\" and quote != "'" and index + 1 < len(text):
@@ -656,33 +669,52 @@ def _restore_shell_word(word: str, literals: dict[str, str]) -> str:
     return word
 
 
+def _is_redirect(word: str, literals: dict[str, str]) -> bool:
+    return word in _REDIRECTS or isinstance(literals.get(word), _DescriptorRedirect)
+
+
 def _move_leading_redirects(words: list[str], literals: dict[str, str]) -> list[str]:
     """Put the executable first while preserving the order of its redirects."""
 
-    def is_redirect(word: str) -> bool:
-        return word in _REDIRECTS or isinstance(literals.get(word), _DescriptorRedirect)
-
     start = 0
-    while start + 1 < len(words) and is_redirect(words[start]):
+    while start + 1 < len(words) and _is_redirect(words[start], literals):
         start += 2
     if not start or start == len(words):
         return words
     end = next(
-        (index for index in range(start + 1, len(words)) if is_redirect(words[index])),
+        (
+            index
+            for index in range(start + 1, len(words))
+            if _is_redirect(words[index], literals)
+        ),
         len(words),
     )
     return [*words[start:end], *words[:start], *words[end:]]
 
 
 def _parse_pipeline(
-    tokens: list[str], index: int, depth: int, braces: dict[str, str], closing: str
-) -> tuple[list[_Piece], int]:
+    tokens: list[str],
+    index: int,
+    depth: int,
+    braces: dict[str, str],
+    literals: dict[str, str],
+    closing: str,
+) -> tuple[_Pipeline, int]:
     pieces: list[_Piece] = []
+    negated = (
+        tokens[index] == "!"
+        and index + 1 < len(tokens)
+        and tokens[index + 1] in {"(", braces["{"]}
+    )
+    if negated:
+        index += 1
     while index < len(tokens):
         token = tokens[index]
         if token in _LIST_END or token == ")" or token == closing:
             break
-        if token == "|":
+        if token in _PIPES:
+            if pieces:
+                pieces[-1].pipe_stderr = token == "|&"
             index += 1
             continue
         brace_group = token == braces["{"]
@@ -695,9 +727,17 @@ def _parse_pipeline(
                     balance += (tokens[index] == token) - (tokens[index] == end)
                     index += 1
                 continue
-            body, index = _parse_list(tokens, index + 1, braces, depth + 1, end)
+            body, index = _parse_list(tokens, index + 1, braces, literals, depth + 1, end)
             if index < len(tokens) and tokens[index] == end:
                 index += 1
+                # A redirect on the group does not add a pipeline stage.
+                while (
+                    index + 1 < len(tokens)
+                    and _is_redirect(tokens[index], literals)
+                    and tokens[index + 1] not in _WORD_STOP
+                    and tokens[index + 1] != closing
+                ):
+                    index += 2
             pieces.append(_Piece("brace" if brace_group else "sub", [], body))
             continue
         words: list[str] = []
@@ -706,23 +746,26 @@ def _parse_pipeline(
             index += 1
         if words:
             pieces.append(_Piece("cmd", words, []))
-    return pieces, index
+    return _Pipeline(pieces, negated), index
 
 
 def _parse_list(
     tokens: list[str],
     index: int,
     braces: dict[str, str],
+    literals: dict[str, str],
     depth: int = 0,
     closing: str = ")",
-) -> tuple[list[tuple[str, list[_Piece]]], int]:
+) -> tuple[list[tuple[str, _Pipeline]], int]:
     """Commands with the operator that terminates each one (``;``, ``&&``, ``||``)."""
-    items: list[tuple[str, list[_Piece]]] = []
+    items: list[tuple[str, _Pipeline]] = []
     while index < len(tokens):
         if tokens[index] == ")" or tokens[index] == closing:
             break
-        pipeline, index = _parse_pipeline(tokens, index, depth, braces, closing)
-        if not pipeline:
+        pipeline, index = _parse_pipeline(
+            tokens, index, depth, braces, literals, closing
+        )
+        if not pipeline.pieces:
             if index < len(tokens) and tokens[index] in _LIST_END:
                 index += 1
                 continue
@@ -975,6 +1018,9 @@ def _unwrap_env(words: list[str]) -> list[str] | None:
         if word == "--":
             index += 1
             break
+        if word in {"-u", "--unset"}:
+            index += 2
+            continue
         if word.startswith("-") or ("=" in word and not word.startswith("=")):
             index += 1
             continue
@@ -1049,6 +1095,13 @@ def unwrap_command(command: list[str]) -> list[str]:
             words = nxt
             continue
         if program in {"sudo", "command"}:
+            if program == "command":
+                for option in words[1:]:
+                    if option == "--" or not option.startswith("-"):
+                        break
+                    flags = set(option[1:])
+                    if flags <= {"p", "v", "V"} and flags & {"v", "V"}:
+                        return words
             nxt = next(
                 (
                     words[index:]
@@ -1203,7 +1256,7 @@ def _apply_directory(command: list[str], dirs: _Dirs) -> None:
     if not invoked:
         return
     program = posixpath.basename(invoked[0]).lower()
-    if program not in {"cd", "pushd", "popd"}:
+    if program not in _DIRECTORY_COMMANDS:
         return
     operands = [
         value
@@ -1263,7 +1316,12 @@ def _hybrid_script_head(words: list[str]) -> str:
 
 def _hybrid_words(value: str) -> list[str]:
     protected, literals = _protect_shell_literals(value)
-    return [_restore_shell_word(word, literals) for word in _lex_shell(protected) or ()]
+    words = _move_leading_redirects(_lex_shell(protected) or [], literals)
+    return [_restore_shell_word(word, literals) for word in words]
+
+
+def _quoted_hybrid_operand(value: str, words: list[str]) -> bool:
+    return len(words) == 1 and ("'" in value or '"' in value)
 
 
 def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
@@ -1285,16 +1343,19 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
         return None
     path_or_option = head.startswith("-") or "/" in head
     starts_quoted = spaced[0] in {"'", '"'}
-    quoted_operand = starts_quoted and len(operand_words) == 1
-    script_start = next(
-        (
-            index
-            for index in range(2, len(items))
-            if len(items[index].split(maxsplit=1)) == 2
-            and _hybrid_script_head(_hybrid_words(items[index])) in _READERS
-        ),
-        len(items),
-    )
+    quoted_operand = _quoted_hybrid_operand(spaced, operand_words)
+    tail: list[str] = []
+    for script_start in range(2, len(items)):
+        item = items[script_start]
+        if len(item.split(maxsplit=1)) == 2:
+            item_words = _hybrid_words(item)
+            if _hybrid_script_head(item_words) in _HYBRID_SCRIPT_HEADS:
+                break
+            if _quoted_hybrid_operand(item, item_words):
+                item = item_words[0]
+        tail.append(item)
+    else:
+        script_start = len(items)
     if not path_or_option and not _single_shell_word(spaced):
         # A later standalone operand supports grouping the spaced value
         # with the reader. A standalone word past a reader script belongs
@@ -1306,7 +1367,7 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
             or (not quoted_operand and not _single_shell_word(compact_operand))
             or second[1].lstrip().startswith("-")
             or head.lower() in _READERS | _SHELLS | _COPY_PROGRAMS | _ENV_WRAPPERS
-            or head.lower() in {"cd", "pushd", "popd", "command", "sudo", "env"}
+            or head.lower() in _DIRECTORY_COMMANDS | {"command", "sudo", "env"}
         ):
             return None
         if not quoted_operand and starts_quoted and spaced[0] == spaced[-1]:
@@ -1318,14 +1379,26 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
         isinstance(value, _DescriptorRedirect) for value in literals.values()
     ):
         return None
-    words = _lex_shell(protected)
+    words = [_restore_shell_word(word, literals) for word in _lex_shell(protected) or ()]
     if not words or len(words) < 2:
         return None
-    executable = _restore_shell_word(words[0], literals)
-    if not path_or_option and posixpath.basename(executable).lower() not in _READERS:
+    invoked = unwrap_command(words)
+    wrapped_reader = (
+        len(invoked) < len(words)
+        and len(invoked) >= 2
+        and posixpath.basename(invoked[0]).lower() in _READERS
+    )
+    if not path_or_option and not (
+        wrapped_reader or posixpath.basename(words[0]).lower() in _READERS
+    ):
         return None
-    operand = _restore_shell_word(words[1], literals) if len(words) == 2 else first[1]
-    return [executable, operand, spaced, *items[2:script_start]], items[script_start:]
+    if wrapped_reader:
+        prefix = words[: len(words) - len(invoked) + 1]
+        operand = " ".join(invoked[1:])
+    else:
+        prefix = words[:1]
+        operand = words[1] if len(words) == 2 else first[1]
+    return [*prefix, operand, spaced, *tail], items[script_start:]
 
 
 def _command_inputs(step: Step) -> Iterator[str | list[str]]:
@@ -1567,13 +1640,13 @@ def _separate_control_tokens(tokens: list[str]) -> list[str]:
     for token in tokens:
         parts = [token]
         if len(token) > 1 and all(char in _SEPARATORS for char in token) and (
-            "\n" in token or re.search(r"\)[;&|]|[;&|]\(", token)
+            "\n" in token or re.search(r"\)[);&|]|[;&|]\(", token)
         ):
             parts = re.findall(r"&&|\|\||\|&|[();&|\n]", token)
         for part in parts:
-            if part == "\n" and separated and separated[-1] in {"|", "&&", "||"}:
+            if part == "\n" and separated and separated[-1] in _PIPES | {"&&", "||"}:
                 continue
-            separated.append("|" if part == "|&" else part)
+            separated.append(part)
     return separated
 
 
@@ -1591,14 +1664,14 @@ def _run_text(
     text = _mask_process_substitutions(_textual_expansions(value))
     tokens, literals = _execution_tokens(text, group_braces=True)
     braces = {literal: token for token, literal in literals.items() if literal in {"{", "}"}}
-    items, _index = _parse_list(_separate_control_tokens(tokens), 0, braces)
+    items, _index = _parse_list(_separate_control_tokens(tokens), 0, braces, literals)
     return _run_list(
         items, dirs, depth, out, literals, persist_dir=persist_dir, bind=bind
     )
 
 
 def _run_list(
-    items: list[tuple[str, list[_Piece]]],
+    items: list[tuple[str, _Pipeline]],
     dirs: _Dirs,
     depth: int,
     out: list[tuple[list[str], str]],
@@ -1608,30 +1681,33 @@ def _run_list(
     bind: bool,
 ) -> bool:
     ok = True
-    prev = ";"
-    for term, pipeline in items:
-        if prev == "&&" and not ok:
-            prev = term
+    start = 0
+    for end, (separator, _) in enumerate(items):
+        if separator in {"&&", "||"} and end + 1 < len(items):
             continue
-        if prev == "||" and ok:
+        # A trailing ampersand scopes the entire preceding AND-OR list.
+        background = separator == "&"
+        list_dirs = _copy_dirs(dirs) if background and end > start else dirs
+        keep_state = not background or list_dirs is not dirs
+        prev = ";"
+        for term, pipeline in items[start : end + 1]:
+            if (prev != "&&" or ok) and (prev != "||" or not ok):
+                ok = _run_pipeline(
+                    pipeline,
+                    list_dirs,
+                    depth,
+                    out,
+                    literals,
+                    persist_dir=persist_dir and keep_state,
+                    bind=bind and keep_state,
+                )
             prev = term
-            continue
-        background = term == "&"
-        ok = _run_pipeline(
-            pipeline,
-            dirs,
-            depth,
-            out,
-            literals,
-            persist_dir=persist_dir and not background,
-            bind=bind and not background,
-        )
-        prev = term
+        start = end + 1
     return ok
 
 
 def _run_pipeline(
-    pieces: list[_Piece],
+    pipeline: _Pipeline,
     dirs: _Dirs,
     depth: int,
     out: list[tuple[list[str], str]],
@@ -1640,12 +1716,12 @@ def _run_pipeline(
     persist_dir: bool,
     bind: bool,
 ) -> bool:
-    multi = len(pieces) > 1
+    multi = len(pipeline.pieces) > 1
     target = dirs if persist_dir and not multi else _copy_dirs(dirs)
     last = True
     produced: list[list[str]] = []
     reads: set[str] = set()
-    for piece in pieces:
+    for piece in pipeline.pieces:
         previous = len(out)
         if piece.kind in {"sub", "brace"}:
             group_dirs = _copy_dirs(target) if multi or piece.kind == "sub" else target
@@ -1661,12 +1737,15 @@ def _run_pipeline(
                 _absorb_words(piece.words, target.assignments, literals)
             last = _run_simple(
                 words,
-                target,
+                _copy_dirs(target) if multi else target,
                 depth,
                 out,
-                persist_dir=persist_dir and not multi,
-                bind=bind and not multi,
+                persist_dir=multi or persist_dir,
+                bind=multi or bind,
             )
+            if piece.pipe_stderr and len(out) > previous:
+                # Apply the implicit 2>&1 to the stage after its explicit redirects.
+                out[previous][0].extend((_DescriptorRedirect(">&", "2"), "1"))
         if not multi or len(out) == previous:
             continue
         expanded, cwd = out[-1]
@@ -1703,7 +1782,7 @@ def _run_pipeline(
         synth = _xargs_command(produced[-2], produced[-1])
         if synth:
             _run_simple(synth, target, depth + 1, out, persist_dir=False, bind=False)
-    return last
+    return not last if pipeline.negated else last
 
 
 def _run_simple(
