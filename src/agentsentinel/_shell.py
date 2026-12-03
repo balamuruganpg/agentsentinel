@@ -1399,12 +1399,24 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     if quoted_operand:
         spaced = operand_words[0]
     protected, literals = _protect_shell_literals(items[0])
-    if any(char in protected for char in ";&|()<>`\n") or any(
-        isinstance(value, _DescriptorRedirect) for value in literals.values()
-    ):
+    if any(char in protected for char in ";&|()<>`\n"):
         return None
-    words = [_restore_shell_word(word, literals) for word in _lex_shell(protected) or ()]
-    if not words or len(words) < 2:
+    tokens = iter(_lex_shell(protected) or ())
+    words: list[str] = []
+    redirects: list[str] = []
+    for token in tokens:
+        redirect = literals.get(token)
+        if not isinstance(redirect, _DescriptorRedirect):
+            words.append(_restore_shell_word(token, literals))
+            continue
+        # Keep stderr redirects in shell order, separate from the reader operands.
+        if redirect.descriptor != "2" or redirect not in _WRITE_REDIRECTS | {">&"}:
+            return None
+        target = next(tokens, "")
+        if not target or _is_redirect(target, literals):
+            return None
+        redirects.extend((redirect, _restore_shell_word(target, literals)))
+    if len(words) < 2:
         return None
     invoked = unwrap_command(words)
     wrapped_reader = (
@@ -1412,17 +1424,16 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
         and len(invoked) >= 2
         and posixpath.basename(invoked[0]).lower() in _READERS
     )
-    if not path_or_option and not (
-        wrapped_reader or posixpath.basename(words[0]).lower() in _READERS
-    ):
+    reader = wrapped_reader or posixpath.basename(words[0]).lower() in _READERS
+    if (redirects or not path_or_option) and not reader:
         return None
-    if wrapped_reader:
+    if wrapped_reader or redirects:
         prefix = words[: len(words) - len(invoked) + 1]
         operand = " ".join(invoked[1:])
     else:
         prefix = words[:1]
         operand = words[1] if len(words) == 2 else first[1]
-    return [*prefix, operand, spaced, *tail], items[script_start:]
+    return [*prefix, operand, spaced, *tail, *redirects], items[script_start:]
 
 
 def _command_inputs(step: Step) -> Iterator[str | list[str]]:
@@ -1752,6 +1763,18 @@ def _run_pipeline(
         ]
         if piece.kind in {"sub", "brace"}:
             group_dirs = _copy_dirs(target) if multi or piece.kind == "sub" else target
+            if multi and not piece.pipe_stderr and words:
+                stdout, stderr = _output_routes(words)
+                # Only record stderr when the group's stdout still goes to the pipe.
+                if stderr and stdout is None and not any(
+                    option in {"&>>", ">&"}
+                    and not isinstance(option, _DescriptorRedirect)
+                    for option in words[::2]
+                ):
+                    # The group opens its stderr file before the body runs.
+                    out.append(
+                        ([":", _DescriptorRedirect(">", "2"), stderr], group_dirs.cwd)
+                    )
             for option, value in zip(words[::2], words[1::2], strict=True):
                 if option == "<" and _uses_descriptor(option, "0") and value:
                     # The group opens the file before any command in its body runs.
