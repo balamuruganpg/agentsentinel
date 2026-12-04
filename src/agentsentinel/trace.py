@@ -3,6 +3,10 @@
 import re
 from dataclasses import dataclass
 
+COMMAND_FIELDS = frozenset(
+    {"command", "cmd", "command_line", "cmdline", "script", "code", "input"}
+)
+
 _SHARED_DOTTED_ALIASES = {
     "db.query": "db_query",
     "email.send": "email_send",
@@ -273,7 +277,14 @@ def _strings(
             indexes.append(index)
         elif isinstance(item, (dict, list)):
             if id(item) in seen:
-                continue
+                # Shared argv has a source position for each occurrence.
+                # A flat string list cannot contain a reference cycle.
+                if not (
+                    isinstance(item, list)
+                    and field.lower() in COMMAND_FIELDS
+                    and all(isinstance(child, str) for child in item)
+                ):
+                    continue
             seen.add(id(item))
             container = next_id
             next_id += 1
