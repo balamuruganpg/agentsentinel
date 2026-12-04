@@ -317,9 +317,7 @@ def _output_routes(words: list[str]) -> tuple[str | None, str]:
     return routes["1"], routes.get("2") or ""
 
 
-def _ansi_escape(
-    value: str, index: int, *, preserve_unknown: bool = False
-) -> tuple[str, int]:
+def _ansi_escape(value: str, index: int, *, ansi_c: bool = False) -> tuple[str, int]:
     """Decode one ANSI-C escape starting at the backslash. Return char and index."""
     if index + 1 >= len(value):
         return "\\", index + 1
@@ -341,8 +339,9 @@ def _ansi_escape(
         end = index + 1
         while end < len(value) and end < index + 4 and value[end] in "01234567":
             end += 1
-        return chr(int(value[index + 1 : end], 8)), end
-    return value[index : index + 2] if preserve_unknown else nxt, index + 2
+        point = int(value[index + 1 : end], 8)
+        return chr(point & 0xFF if ansi_c else point), end
+    return value[index : index + 2] if ansi_c else nxt, index + 2
 
 
 def _decode_printf_escapes(value: str) -> str:
@@ -383,20 +382,30 @@ def _apply_printf(fmt: str, args: list[str]) -> str | None:
     return "".join(parts)
 
 
-def _static_printf(body: str) -> str | None:
+def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
     try:
         words = shlex.split(body, posix=True)
     except ValueError:
         return None
+    if (
+        allow_command
+        and len(words) >= 2
+        and words[0] == "command"
+        and words[1].startswith("/")
+    ):
+        words = words[1:]
     if len(words) < 2 or posixpath.basename(words[0]) != "printf":
         return None
     return _apply_printf(_decode_printf_escapes(words[1]), words[2:])
 
 
+_CASE_IN_TEXT = r"(?P<gap>[ \t\r\n]+(?:#[^\n]*\n[ \t\r\n]*)*)in(?=$|[ \t\r\n();&|<>])"
 _CASE_HEADER = re.compile(
     r"""case[ \t]+(?:[^ \t\r\n"'\\();&|<>]|\\[^\n]|'[^']*'|"(?:[^"\\]|\\.)*")+"""
-    r"(?P<gap>[ \t\r\n]+(?:#[^\n]*\n[ \t\r\n]*)*)in(?=$|[ \t\r\n();&|<>])"
+    + _CASE_IN_TEXT
 )
+_CASE_SUBJECT = re.compile(r"case[ \t]+\$\(")
+_CASE_IN = re.compile(_CASE_IN_TEXT)
 _CASE_COMMENT = re.compile(r"#[^\n]*")
 _CASE_END = re.compile(r"esac(?=$|[ \t\r\n);&|<>])")
 _BACKTICK_BODY = re.compile(r"`((?:[^`\\]|\\.)*)`", re.DOTALL)
@@ -416,6 +425,7 @@ def _balanced_paren(
     quoted_substitutions: list[int] = []
     parameters: list[int] = []
     cases: list[tuple[int, bool]] = []
+    case_subjects: list[int] = []
     word_start = True
     command_start = True
     while index < len(value):
@@ -483,15 +493,6 @@ def _balanced_paren(
                 continue
             index += 1
             continue
-        if command_start and (header := _CASE_HEADER.match(value, index)):
-            if comments is not None:
-                for comment in _CASE_COMMENT.finditer(
-                    value, header.start("gap"), header.end("gap")
-                ):
-                    comments[comment.start()] = comment.end()
-            cases.append((depth, True))
-            index = header.end()
-            continue
         if cases and cases[-1][0] == depth:
             _, in_pattern = cases[-1]
             if command_start and (end := _CASE_END.match(value, index)):
@@ -511,6 +512,33 @@ def _balanced_paren(
                 command_start = char == ")"
                 index += 1
                 continue
+        header = _CASE_HEADER.match(value, index) if command_start else None
+        if (
+            header is None
+            and command_start
+            and (subject := _CASE_SUBJECT.match(value, index))
+        ):
+            # Balance the subject substitution before looking for the case's `in`.
+            depth += 1
+            case_subjects.append(depth)
+            index = subject.end()
+            word_start = command_start = True
+            continue
+        if char == ")" and case_subjects and case_subjects[-1] == depth:
+            case_subjects.pop()
+            header = _CASE_IN.match(value, index + 1)
+            if header is not None:
+                depth -= 1
+        if header is not None:
+            if comments is not None:
+                for comment in _CASE_COMMENT.finditer(
+                    value, header.start("gap"), header.end("gap")
+                ):
+                    comments[comment.start()] = comment.end()
+            cases.append((depth, True))
+            index = header.end()
+            word_start = command_start = True
+            continue
         if char == "(":
             depth += 1
         elif char == ")":
@@ -609,7 +637,7 @@ def _expand_ansi_c(value: str, *, strip_comments: bool = False) -> str:
                     cursor += 1
                     break
                 if value[cursor] == "\\":
-                    char, cursor = _ansi_escape(value, cursor, preserve_unknown=True)
+                    char, cursor = _ansi_escape(value, cursor, ansi_c=True)
                     decoded.append(char)
                     continue
                 decoded.append(value[cursor])
@@ -632,7 +660,9 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
     length = len(value)
     single = False
     double = False
-    prefixes = ("printf", "/") if allow_absolute else ("printf",)
+    prefixes = (
+        ("printf", "/", "'/", '\"/', "command") if allow_absolute else ("printf",)
+    )
     while index < length:
         char = value[index]
         if single:
@@ -660,7 +690,7 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
             if end is not None:
                 body = value[index + 2 : end - 1]
                 if body.lstrip().startswith(prefixes):
-                    output = _static_printf(body)
+                    output = _static_printf(body, allow_command=allow_absolute)
                     if output is not None:
                         parts.append(_quote_expansion(output, double))
                         index = end
@@ -1011,15 +1041,12 @@ def _absorb_words(
 ) -> None:
     """Persist shell assignments into ``known``."""
     index = 0
-    if words and posixpath.basename(words[0]).lower() == "local":
+    start = next(_argument_indexes(words, literals), len(words))
+    program = posixpath.basename(words[start]).lower() if start < len(words) else ""
+    if program == "local":
         return
-    exported = bool(words) and posixpath.basename(words[0]).lower() in {
-        "export",
-        "declare",
-        "typeset",
-    }
-    if exported:
-        operands = words[1:]
+    if program in {"export", "declare", "typeset"}:
+        operands = words[start + 1 :]
         words = [operands[i] for i in _argument_indexes(operands, literals)]
         while index < len(words) and words[index].startswith("-"):
             index += 1
@@ -1580,11 +1607,11 @@ def _quoted_hybrid_operand(value: str, words: list[str]) -> bool:
 def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     """Recognize an initial executable and operand followed by argv elements."""
     first = items[0].split(maxsplit=1)
-    second = items[1].split(maxsplit=1)
-    if len(first) != 2 or not second:
+    if len(first) != 2:
         return None
-    head = second[0]
     spaced = items[1]
+    second = spaced.split(maxsplit=1)
+    head = second[0] if second else ""
     operand_words = (
         _hybrid_words(spaced) if len(second) == 2 or "'" in spaced or '"' in spaced else []
     )
@@ -1597,7 +1624,7 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     ):
         return None
     path_or_option = head.startswith("-") or "/" in head
-    starts_quoted = spaced[0] in {"'", '"'}
+    starts_quoted = spaced.startswith(("'", '"'))
     quoted_operand = _quoted_hybrid_operand(spaced, operand_words)
     tail: list[str] = []
     for script_start in range(2, len(items)):
@@ -1612,7 +1639,7 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
         tail.append(item)
     else:
         script_start = len(items)
-    if not path_or_option and not _single_shell_word(spaced):
+    if spaced and not path_or_option and not _single_shell_word(spaced):
         # A later standalone operand supports grouping the spaced value
         # with the reader. A standalone word past a reader script belongs
         # to the remaining entries, so it cannot justify grouping.
@@ -2016,13 +2043,11 @@ def _literal_group_noops(
     literals: dict[str, str],
     known: dict[str, str],
 ) -> bool:
-    stages = [pipeline.pieces for pipeline in executed]
+    stages = [piece for pipeline in executed for piece in pipeline.pieces]
     if commands and len(commands) == len(stages) and all(
-        len(group) == 1 and group[0].kind == "cmd" for group in stages
+        piece.kind == "cmd" and not piece.pipe_stderr for piece in stages
     ):
-        sources = [
-            _move_leading_redirects(group[0].words, literals) for group in stages
-        ]
+        sources = [_move_leading_redirects(piece.words, literals) for piece in stages]
     elif len(commands) == 1:
         sources = [[]]
     else:
@@ -2208,7 +2233,7 @@ def _run_simple(
                     start = next(_argument_indexes(tokens, literals), len(args))
                     # Keep outer redirect evidence when reparsing the eval body.
                     for index, token in enumerate(tokens[:-1]):
-                        if args[index] in {">>", "&>>"} and _is_redirect(
+                        if args[index] in _WRITE_REDIRECTS | {"&>>"} and _is_redirect(
                             token, literals
                         ):
                             args[index + 1] = shlex.quote(args[index + 1])
