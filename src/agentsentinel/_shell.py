@@ -317,7 +317,9 @@ def _output_routes(words: list[str]) -> tuple[str | None, str]:
     return routes["1"], routes.get("2") or ""
 
 
-def _ansi_escape(value: str, index: int) -> tuple[str, int]:
+def _ansi_escape(
+    value: str, index: int, *, preserve_unknown: bool = False
+) -> tuple[str, int]:
     """Decode one ANSI-C escape starting at the backslash. Return char and index."""
     if index + 1 >= len(value):
         return "\\", index + 1
@@ -340,7 +342,7 @@ def _ansi_escape(value: str, index: int) -> tuple[str, int]:
         while end < len(value) and end < index + 4 and value[end] in "01234567":
             end += 1
         return chr(int(value[index + 1 : end], 8)), end
-    return nxt, index + 2
+    return value[index : index + 2] if preserve_unknown else nxt, index + 2
 
 
 def _decode_printf_escapes(value: str) -> str:
@@ -393,8 +395,9 @@ def _static_printf(body: str) -> str | None:
 
 _CASE_HEADER = re.compile(
     r"""case[ \t]+(?:[^ \t\r\n"'\\();&|<>]|\\[^\n]|'[^']*'|"(?:[^"\\]|\\.)*")+"""
-    r"[ \t\r\n]+in(?=$|[ \t\r\n();&|<>])"
+    r"(?P<gap>[ \t\r\n]+(?:#[^\n]*\n[ \t\r\n]*)*)in(?=$|[ \t\r\n();&|<>])"
 )
+_CASE_COMMENT = re.compile(r"#[^\n]*")
 _CASE_END = re.compile(r"esac(?=$|[ \t\r\n);&|<>])")
 _BACKTICK_BODY = re.compile(r"`((?:[^`\\]|\\.)*)`", re.DOTALL)
 
@@ -447,6 +450,10 @@ def _balanced_paren(
                 comments[index] = end
             index = end
             continue
+        if char == "`" and (backticks := _BACKTICK_BODY.match(value, index)):
+            word_start = command_start = False
+            index = backticks.end()
+            continue
         if double:
             if value.startswith("$(", index):
                 if quote_changes is not None:
@@ -477,6 +484,11 @@ def _balanced_paren(
             index += 1
             continue
         if command_start and (header := _CASE_HEADER.match(value, index)):
+            if comments is not None:
+                for comment in _CASE_COMMENT.finditer(
+                    value, header.start("gap"), header.end("gap")
+                ):
+                    comments[comment.start()] = comment.end()
             cases.append((depth, True))
             index = header.end()
             continue
@@ -582,7 +594,7 @@ def _expand_ansi_c(value: str, *, strip_comments: bool = False) -> str:
                 substitution_quotes = quote_changes
                 substitution_quotes[end - 1] = True
                 double = False
-        if double and char == "`" and (backticks := _BACKTICK_BODY.match(value, index)):
+        if char == "`" and (backticks := _BACKTICK_BODY.match(value, index)):
             parts.extend(("`", _expand_ansi_c(backticks[1], strip_comments=True), "`"))
             word_start = False
             index = backticks.end()
@@ -597,7 +609,7 @@ def _expand_ansi_c(value: str, *, strip_comments: bool = False) -> str:
                     cursor += 1
                     break
                 if value[cursor] == "\\":
-                    char, cursor = _ansi_escape(value, cursor)
+                    char, cursor = _ansi_escape(value, cursor, preserve_unknown=True)
                     decoded.append(char)
                     continue
                 decoded.append(value[cursor])
@@ -613,13 +625,14 @@ def _expand_ansi_c(value: str, *, strip_comments: bool = False) -> str:
     return "".join(parts)
 
 
-def _expand_printf_subs(value: str) -> str:
+def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
     """Replace a static ``$(printf ...)`` with the text printf would write."""
     parts: list[str] = []
     index = 0
     length = len(value)
     single = False
     double = False
+    prefixes = ("printf", "/") if allow_absolute else ("printf",)
     while index < length:
         char = value[index]
         if single:
@@ -646,7 +659,7 @@ def _expand_printf_subs(value: str) -> str:
             end = _balanced_paren(value, index + 1)
             if end is not None:
                 body = value[index + 2 : end - 1]
-                if body.lstrip().startswith("printf"):
+                if body.lstrip().startswith(prefixes):
                     output = _static_printf(body)
                     if output is not None:
                         parts.append(_quote_expansion(output, double))
@@ -842,6 +855,16 @@ def _is_redirect(word: str, literals: dict[str, str]) -> bool:
     )
 
 
+def _argument_indexes(words: list[str], literals: dict[str, str]) -> Iterator[int]:
+    """Locate arguments in source tokens, skipping redirect operators and targets."""
+    tokens = iter(enumerate(words))
+    for index, word in tokens:
+        if _is_redirect(word, literals):
+            next(tokens, None)
+        else:
+            yield index
+
+
 def _move_leading_redirects(words: list[str], literals: dict[str, str]) -> list[str]:
     """Drop temporary assignments and put the executable before its redirects."""
 
@@ -996,7 +1019,8 @@ def _absorb_words(
         "typeset",
     }
     if exported:
-        index = 1
+        operands = words[1:]
+        words = [operands[i] for i in _argument_indexes(operands, literals)]
         while index < len(words) and words[index].startswith("-"):
             index += 1
     else:
@@ -1618,7 +1642,9 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
         )
         for index, (previous, token) in enumerate(pairwise(head_tokens))
     ):
-        protected, literals = _protect_shell_literals(_expand_printf_subs(head_text))
+        protected, literals = _protect_shell_literals(
+            _expand_printf_subs(head_text, allow_absolute=True)
+        )
         head_tokens = _lex_shell(protected) or []
     tokens = iter(head_tokens)
     script_punctuation = _SHELL_PUNCTUATION + "`"
@@ -1635,9 +1661,10 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
         operator = redirect or token
         if operator not in _WRITE_REDIRECTS | {"&>>", ">&", "<", "<>", "<<<"}:
             return None
-        target = next(tokens, "")
+        target = next(tokens, None)
         if (
-            not target
+            target is None
+            or (not target and operator != "<<<")
             or _is_redirect(target, literals)
             or any(char in target for char in script_punctuation)
         ):
@@ -1951,6 +1978,7 @@ def _run_list(
     *,
     persist_dir: bool,
     bind: bool,
+    executed: list[_Pipeline] | None = None,
 ) -> bool:
     ok = True
     start = 0
@@ -1963,6 +1991,8 @@ def _run_list(
         prev = ";"
         for term, pipeline in items[start : end + 1]:
             if (prev != "&&" or ok) and (prev != "||" or not ok):
+                if executed is not None:
+                    executed.append(pipeline)
                 ok = _run_pipeline(
                     pipeline,
                     list_dirs,
@@ -1981,16 +2011,18 @@ def _run_list(
 
 
 def _literal_group_noops(
-    piece: _Piece,
+    executed: list[_Pipeline],
     commands: list[tuple[list[str], str]],
     literals: dict[str, str],
     known: dict[str, str],
 ) -> bool:
-    stages = [pipeline.pieces for _, pipeline in piece.body]
+    stages = [pipeline.pieces for pipeline in executed]
     if commands and len(commands) == len(stages) and all(
         len(group) == 1 and group[0].kind == "cmd" for group in stages
     ):
-        sources = [_move_leading_redirects(group[0].words, literals) for group in stages]
+        sources = [
+            _move_leading_redirects(group[0].words, literals) for group in stages
+        ]
     elif len(commands) == 1:
         sources = [[]]
     else:
@@ -2066,11 +2098,19 @@ def _run_pipeline(
                     # The group opens the file before any command in its body runs.
                     out.append(([":", option, value], group_dirs.cwd))
             previous = len(out)
+            executed: list[_Pipeline] | None = [] if group_stderr else None
             last = _run_list(
-                piece.body, group_dirs, depth, out, literals, persist_dir=True, bind=True
+                piece.body,
+                group_dirs,
+                depth,
+                out,
+                literals,
+                persist_dir=True,
+                bind=True,
+                executed=executed,
             )
-            if group_stderr and not _literal_group_noops(
-                piece, out[previous:], literals, group_dirs.assignments
+            if executed is not None and not _literal_group_noops(
+                executed, out[previous:], literals, group_dirs.assignments
             ):
                 # The group opens its stderr file before the body runs.
                 out.insert(
@@ -2088,6 +2128,7 @@ def _run_pipeline(
                 out,
                 persist_dir=multi or persist_dir,
                 bind=multi or bind,
+                source=(tokens, literals),
             )
             if piece.pipe_stderr and len(out) > previous:
                 # Apply the implicit 2>&1 to the stage after its explicit redirects.
@@ -2139,6 +2180,7 @@ def _run_simple(
     *,
     persist_dir: bool,
     bind: bool,
+    source: tuple[list[str], dict[str, str]] | None = None,
 ) -> bool:
     if not words:
         return True
@@ -2148,25 +2190,35 @@ def _run_simple(
     if persist_dir:
         _apply_directory(words, dirs)
     if depth < _NESTED_SHELL_DEPTH:
+        invoked, directory = _unwrap_command(words)
+        child_cwd = _resolve_path(directory, cwd) if directory else cwd
         script = _shell_c_script(words)
         if script:
             fork = _copy_dirs(dirs)
-            _, directory = _unwrap_command(words)
-            if directory:
-                fork.cwd = _resolve_path(directory, cwd)
+            fork.cwd = child_cwd
             return _run_text(script, fork, depth + 1, out, bind=True, persist_dir=True)
         else:
-            invoked = unwrap_command(words)
             program = posixpath.basename(invoked[0]).lower() if invoked else ""
             if program == "eval" and len(invoked) >= 2:
                 args = invoked[1:]
                 start = 0
-                while start + 1 < len(args) and (
-                    args[start] in _REDIRECTS or args[start] == "&>>"
-                ):
-                    if args[start] == "&>>":
-                        args[start + 1] = shlex.quote(args[start + 1])
-                    start += 2
+                if source is not None:
+                    tokens, literals = source
+                    tokens = tokens[-len(args) :]
+                    start = next(_argument_indexes(tokens, literals), len(args))
+                    # Keep outer redirect evidence when reparsing the eval body.
+                    for index, token in enumerate(tokens[:-1]):
+                        if args[index] in {">>", "&>>"} and _is_redirect(
+                            token, literals
+                        ):
+                            args[index + 1] = shlex.quote(args[index + 1])
+                else:
+                    while start + 1 < len(args) and (
+                        args[start] in _REDIRECTS or args[start] == "&>>"
+                    ):
+                        if args[start] == "&>>":
+                            args[start + 1] = shlex.quote(args[start + 1])
+                        start += 2
                 if start < len(args) and args[start] == "--":
                     del args[start]
                 inner = " ".join(args)
@@ -2190,9 +2242,10 @@ def _run_simple(
                         remote, dirs, depth + 1, out, persist_dir=False, bind=False
                     )
             elif program in _SHELLS:
-                text = _script_file(invoked, cwd)
+                text = _script_file(invoked, child_cwd)
                 if text:
                     fork = _copy_dirs(dirs)
+                    fork.cwd = child_cwd
                     return _run_text(
                         text, fork, depth + 1, out, bind=True, persist_dir=True
                     )
