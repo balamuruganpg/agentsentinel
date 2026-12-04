@@ -242,6 +242,7 @@ def _fold_windows_paths(value: str) -> str:
 
 _ASSIGN_WORD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(=|\+=)(.*)$", re.DOTALL)
 _ASSIGN_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
+_TIMING_WORD = re.compile(r"t(?:\\\n)*i(?:\\\n)*m(?:\\\n)*e(?:\\\n)*")
 _TIMING_OPTION = re.compile(r"-(?:\\\n)*p(?:\\\n)*")
 _ANSI_SIMPLE = {
     "a": "\a",
@@ -390,17 +391,33 @@ def _static_printf(body: str) -> str | None:
     return _apply_printf(_decode_printf_escapes(words[1]), words[2:])
 
 
+_CASE_HEADER = re.compile(
+    r"""case[ \t]+(?:[^ \t\r\n"'\\();&|<>]|\\[^\n]|'[^']*'|"(?:[^"\\]|\\.)*")+"""
+    r"[ \t\r\n]+in(?=$|[ \t\r\n();&|<>])"
+)
+_CASE_END = re.compile(r"esac(?=$|[ \t\r\n);&|<>])")
+_BACKTICK_BODY = re.compile(r"`((?:[^`\\]|\\.)*)`", re.DOTALL)
+
+
 def _balanced_paren(
-    value: str, index: int, *, comments: dict[int, int] | None = None
+    value: str,
+    index: int,
+    *,
+    comments: dict[int, int] | None = None,
+    quote_changes: dict[int, bool] | None = None,
 ) -> int | None:
     """Index just past the ``)`` that closes a group starting at ``index``."""
     depth = 0
     single = False
     double = False
     quoted_substitutions: list[int] = []
+    parameters: list[int] = []
+    cases: list[tuple[int, bool]] = []
     word_start = True
+    command_start = True
     while index < len(value):
         char = value[index]
+        in_parameter = bool(parameters) and parameters[-1] == depth
         if single:
             single = char != "'"
             index += 1
@@ -409,20 +426,20 @@ def _balanced_paren(
             not double or value[index + 1 : index + 2] in {'"', "\\", "$", "`", "\n"}
         ):
             if value[index + 1 : index + 2] != "\n":
-                word_start = False
+                word_start = command_start = False
             index += 2
             continue
         if char == "'" and not double:
             single = True
-            word_start = False
+            word_start = command_start = False
             index += 1
             continue
         if char == '"':
             double = not double
-            word_start = False
+            word_start = command_start = False
             index += 1
             continue
-        if char == "#" and not double and word_start:
+        if char == "#" and not double and word_start and not in_parameter:
             end = value.find("\n", index)
             if end == -1:
                 return None
@@ -432,29 +449,75 @@ def _balanced_paren(
             continue
         if double:
             if value.startswith("$(", index):
+                if quote_changes is not None:
+                    quote_changes[index] = False
                 depth += 1
                 quoted_substitutions.append(depth)
                 double = False
-                word_start = True
+                word_start = command_start = True
                 index += 2
             else:
                 index += 1
             continue
+        if value.startswith("${", index):
+            parameters.append(depth)
+            word_start = command_start = False
+            index += 2
+            continue
+        if in_parameter:
+            # Parentheses in the parameter word are literal unless they
+            # introduce a nested command substitution.
+            if char == "}":
+                parameters.pop()
+            elif value.startswith("$(", index):
+                depth += 1
+                word_start = command_start = True
+                index += 2
+                continue
+            index += 1
+            continue
+        if command_start and (header := _CASE_HEADER.match(value, index)):
+            cases.append((depth, True))
+            index = header.end()
+            continue
+        if cases and cases[-1][0] == depth:
+            _, in_pattern = cases[-1]
+            if command_start and (end := _CASE_END.match(value, index)):
+                cases.pop()
+                index = end.end()
+                word_start = command_start = False
+                continue
+            if not in_pattern and value.startswith((";;", ";&"), index):
+                cases[-1] = (depth, True)
+                word_start = command_start = True
+                index += 3 if value.startswith(";;&", index) else 2
+                continue
+            if in_pattern and (char == ")" or (char == "(" and command_start)):
+                # A case arm's closing parenthesis has an optional opener.
+                cases[-1] = (depth, char == "(")
+                word_start = True
+                command_start = char == ")"
+                index += 1
+                continue
         if char == "(":
             depth += 1
         elif char == ")":
             if quoted_substitutions and depth == quoted_substitutions[-1]:
                 quoted_substitutions.pop()
                 double = True
+                if quote_changes is not None:
+                    quote_changes[index] = True
             depth -= 1
             if depth == 0:
                 return index + 1
         word_start = not double and char in _SHELL_WORD_BREAKS
+        if char not in " \t\r":
+            command_start = not double and char in "(\n;|&"
         index += 1
     return None
 
 
-def _expand_ansi_c(value: str) -> str:
+def _expand_ansi_c(value: str, *, strip_comments: bool = False) -> str:
     """Turn ``$'...'`` into a quoted literal bash would have produced."""
     parts: list[str] = []
     index = 0
@@ -464,11 +527,13 @@ def _expand_ansi_c(value: str) -> str:
     word_start = True
     substitution_end = 0
     substitution_comments: dict[int, int] = {}
+    substitution_quotes: dict[int, bool] = {}
     while index < length:
         char = value[index]
         if index in substitution_comments:
             index = substitution_comments[index]
             continue
+        double = substitution_quotes.get(index, double)
         if single:
             parts.append(char)
             if char == "'":
@@ -499,18 +564,30 @@ def _expand_ansi_c(value: str) -> str:
             end = value.find("\n", index)
             if end == -1:
                 end = length
-            parts.append(value[index:end])
+            if not strip_comments:
+                parts.append(value[index:end])
             index = end
             continue
         if double and index >= substitution_end and value.startswith("$(", index):
             # A quoted substitution starts a new shell context. Remove its
             # comments before their quotes reach the later expansion passes.
             comments: dict[int, int] = {}
-            end = _balanced_paren(value, index + 1, comments=comments)
+            quote_changes: dict[int, bool] = {}
+            end = _balanced_paren(
+                value, index + 1, comments=comments, quote_changes=quote_changes
+            )
             if end is not None:
                 substitution_end = end
                 substitution_comments = comments
-        if value.startswith("$'", index):
+                substitution_quotes = quote_changes
+                substitution_quotes[end - 1] = True
+                double = False
+        if double and char == "`" and (backticks := _BACKTICK_BODY.match(value, index)):
+            parts.extend(("`", _expand_ansi_c(backticks[1], strip_comments=True), "`"))
+            word_start = False
+            index = backticks.end()
+            continue
+        if not double and value.startswith("$'", index):
             cursor = index + 2
             decoded: list[str] = []
             closed = False
@@ -526,7 +603,7 @@ def _expand_ansi_c(value: str) -> str:
                 decoded.append(value[cursor])
                 cursor += 1
             if closed:
-                parts.append(_quote_expansion("".join(decoded), double))
+                parts.append(_quote_expansion("".join(decoded), double_quoted=False))
                 word_start = False
                 index = cursor
                 continue
@@ -713,12 +790,15 @@ def _protect_shell_literals(
         ):
             # Only an unquoted standalone brace can delimit a command group.
             char = braces[char]
-        elif group_braces and word_start and text.startswith("time", index) and (
-            index + 4 == len(text) or text[index + 4] in _SHELL_WORD_BREAKS
+        elif (
+            group_braces
+            and word_start
+            and (timing := _TIMING_WORD.match(text, index))
+            and (timing.end() == len(text) or text[timing.end()] in _SHELL_WORD_BREAKS)
         ):
             parts.append(protected["time"])
             word_start = False
-            index += 4
+            index = timing.end()
             continue
         elif (
             group_braces
@@ -812,7 +892,7 @@ def _parse_pipeline(
             if not negated and tokens[after_time] == "!":
                 negated = after_time + 1 < len(tokens)
                 index = after_time + negated
-            elif negated and tokens[after_time] == braces["{"]:
+            elif tokens[after_time] == braces["{"]:
                 index = after_time
     while index < len(tokens):
         token = tokens[index]
@@ -919,15 +999,23 @@ def _absorb_words(
         index = 1
         while index < len(words) and words[index].startswith("-"):
             index += 1
-    elif any(not _ASSIGN_WORD.fullmatch(word) for word in words):
-        return
+    else:
+        assignments: list[str] = []
+        tokens = iter(words)
+        for word in tokens:
+            if _is_redirect(word, literals):
+                if next(tokens, None) is None:
+                    return
+            elif _ASSIGN_WORD.fullmatch(word):
+                assignments.append(word)
+            else:
+                return
+        words = assignments
     for word in words[index:]:
         match = _ASSIGN_WORD.fullmatch(word)
         if match is None:
             break
         name, operator, value = match.groups()
-        if exported and operator == "+=":
-            break
         raw = _expand_names(value, known)
         if "$" not in raw and "`" not in raw:
             prefix = known.get(name, "") if operator == "+=" else ""
@@ -982,7 +1070,7 @@ def _substitute_assignments(value: str) -> str:
 
 
 def _mask_process_substitutions(value: str) -> str:
-    """Hide unquoted `<(...)` so the parenthesis does not detach the next word.
+    """Hide unquoted process substitutions so they stay within their word.
 
     Quoted `$(cat ...)` stays quoted, and unquoted `$(...)` stays unmasked:
     the parenthesis split is what exposes `$(/bin/cat)`.
@@ -1028,7 +1116,7 @@ def _mask_process_substitutions(value: str) -> str:
             parts.append(value[index:end])
             index = end
             continue
-        if not double and value.startswith("<(", index):
+        if not double and value.startswith(("<(", ">("), index):
             parts.append("__procsub__")
             word_start = False
             index = _balanced_paren(value, index + 1) or length
@@ -1522,8 +1610,13 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     protected, literals = _protect_shell_literals(head_text)
     head_tokens = _lex_shell(protected) or []
     if any(
-        token == "(" and previous.endswith("$") and _ASSIGN_PREFIX.match(previous)
-        for previous, token in pairwise(head_tokens)
+        token == "("
+        and previous.endswith("$")
+        and (
+            _ASSIGN_PREFIX.match(previous)
+            or (index > 0 and _is_redirect(head_tokens[index - 1], literals))
+        )
+        for index, (previous, token) in enumerate(pairwise(head_tokens))
     ):
         protected, literals = _protect_shell_literals(_expand_printf_subs(head_text))
         head_tokens = _lex_shell(protected) or []
@@ -1887,19 +1980,37 @@ def _run_list(
     return ok
 
 
-def _literal_group_noop(
-    piece: _Piece, body: list[str], literals: dict[str, str], known: dict[str, str]
+def _literal_group_noops(
+    piece: _Piece,
+    commands: list[tuple[list[str], str]],
+    literals: dict[str, str],
+    known: dict[str, str],
+) -> bool:
+    stages = [pipeline.pieces for _, pipeline in piece.body]
+    if commands and len(commands) == len(stages) and all(
+        len(group) == 1 and group[0].kind == "cmd" for group in stages
+    ):
+        sources = [_move_leading_redirects(group[0].words, literals) for group in stages]
+    elif len(commands) == 1:
+        sources = [[]]
+    else:
+        return False
+    return all(
+        _literal_noop(words, tokens, literals, known)
+        for (words, _), tokens in zip(commands, sources, strict=True)
+    )
+
+
+def _literal_noop(
+    body: list[str], tokens: list[str], literals: dict[str, str], known: dict[str, str]
 ) -> bool:
     if body[:1] in (["command"], ["builtin"]):
         body = unwrap_command(body)
     if body[:1] != [":"]:
         return False
     operands = body[1:]
-    if operands and len(piece.body) == 1:
-        stages = piece.body[0][1].pieces
-        if len(stages) == 1 and stages[0].kind == "cmd":
-            tokens = _move_leading_redirects(stages[0].words, literals)
-            operands = [_expand_names(word, known) for word in tokens[-len(operands):]]
+    if operands and tokens:
+        operands = [_expand_names(word, known) for word in tokens[-len(operands):]]
     for word in operands:
         if _is_redirect(word, literals) or "__procsub__" in word:
             return False
@@ -1958,17 +2069,15 @@ def _run_pipeline(
             last = _run_list(
                 piece.body, group_dirs, depth, out, literals, persist_dir=True, bind=True
             )
-            if group_stderr:
-                body = out[previous][0] if len(out) == previous + 1 else []
-                if not _literal_group_noop(
-                    piece, body, literals, group_dirs.assignments
-                ):
-                    # The group opens its stderr file before the body runs.
-                    out.insert(
-                        group_start,
-                        ([":", _DescriptorRedirect(">", "2"), group_stderr], entry_cwd),
-                    )
-                    previous += 1
+            if group_stderr and not _literal_group_noops(
+                piece, out[previous:], literals, group_dirs.assignments
+            ):
+                # The group opens its stderr file before the body runs.
+                out.insert(
+                    group_start,
+                    ([":", _DescriptorRedirect(">", "2"), group_stderr], entry_cwd),
+                )
+                previous += 1
         else:
             if bind and not multi:
                 _absorb_words(piece.words, target.assignments, literals)
@@ -2042,19 +2151,25 @@ def _run_simple(
         script = _shell_c_script(words)
         if script:
             fork = _copy_dirs(dirs)
+            _, directory = _unwrap_command(words)
+            if directory:
+                fork.cwd = _resolve_path(directory, cwd)
             return _run_text(script, fork, depth + 1, out, bind=True, persist_dir=True)
         else:
             invoked = unwrap_command(words)
             program = posixpath.basename(invoked[0]).lower() if invoked else ""
             if program == "eval" and len(invoked) >= 2:
-                start = 1
-                while start + 1 < len(invoked) and (
-                    invoked[start] in _REDIRECTS or invoked[start] == "&>>"
+                args = invoked[1:]
+                start = 0
+                while start + 1 < len(args) and (
+                    args[start] in _REDIRECTS or args[start] == "&>>"
                 ):
+                    if args[start] == "&>>":
+                        args[start + 1] = shlex.quote(args[start + 1])
                     start += 2
-                if start < len(invoked) and invoked[start] == "--":
-                    invoked = invoked[:start] + invoked[start + 1 :]
-                inner = " ".join(invoked[1:])
+                if start < len(args) and args[start] == "--":
+                    del args[start]
+                inner = " ".join(args)
                 return _run_text(
                     inner,
                     dirs if persist_dir else _copy_dirs(dirs),

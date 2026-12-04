@@ -268,6 +268,7 @@ def _strings(
     seen: set[int] = set()
     active: dict[int, None] = {}
     command_containers: set[int] = set()
+    command_lists: set[int] = set()
     strings: list[str] = []
     fields: list[tuple[str, str]] = []
     origins: list[int] = []
@@ -297,19 +298,25 @@ def _strings(
             identity = id(item)
             if identity in active:
                 continue
+            command_list = isinstance(item, list) and field.lower() in COMMAND_FIELDS
             if identity in seen:
-                shared_argv = (
-                    isinstance(item, list)
-                    and field.lower() in COMMAND_FIELDS
-                    and all(isinstance(child, str) for child in item)
+                shared_argv = command_list and all(
+                    isinstance(child, str) for child in item
                 )
                 if not shared_argv:
-                    if not repeat_commands or identity not in command_containers:
+                    # A list inherits its field, so a metadata walk may not
+                    # have discovered the commands in this occurrence yet.
+                    first_command_list = command_list and identity not in command_lists
+                    if not repeat_commands or (
+                        not first_command_list and identity not in command_containers
+                    ):
                         continue
                     # Replay command fields at this occurrence without
                     # duplicating unrelated arguments from the shared object.
                     replay = True
             seen.add(identity)
+            if command_list:
+                command_lists.add(identity)
             active[identity] = None
             pending.append(identity)
             container = next_id
