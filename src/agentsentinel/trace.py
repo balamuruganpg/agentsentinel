@@ -6,6 +6,9 @@ from dataclasses import dataclass
 COMMAND_FIELDS = frozenset(
     {"command", "cmd", "command_line", "cmdline", "script", "code", "input"}
 )
+SHELL_TOOLS = frozenset(
+    {"shell", "bash", "sh", "exec", "exec_command", "run_command", "code_exec"}
+)
 
 _SHARED_DOTTED_ALIASES = {
     "db.query": "db_query",
@@ -249,6 +252,7 @@ def _strings(
     value: object,
     *,
     omit_steps: bool = False,
+    repeat_commands: bool = False,
 ) -> tuple[
     tuple[str, ...],
     tuple[tuple[str, str], ...],
@@ -260,8 +264,10 @@ def _strings(
     # Each string remembers the container that held it and its source index.
     # The walk is still a stack, so field order is unchanged; the index puts a
     # path list back into source order at join time.
-    pending: list[tuple[str, object, int, int]] = [("", value, 0, 0)]
+    pending: list[tuple[str, object, int, int, bool] | int] = [("", value, 0, 0, False)]
     seen: set[int] = set()
+    active: dict[int, None] = {}
+    command_containers: set[int] = set()
     strings: list[str] = []
     fields: list[tuple[str, str]] = []
     origins: list[int] = []
@@ -269,27 +275,47 @@ def _strings(
     list_origins: set[int] = set()
     next_id = 1
     while pending:
-        field, item, origin, index = pending.pop()
+        entry = pending.pop()
+        if isinstance(entry, int):
+            del active[entry]
+            if entry in command_containers and active:
+                command_containers.add(next(reversed(active)))
+            continue
+        field, item, origin, index, replay = entry
         if isinstance(item, str):
+            field = field.lower()
+            command_field = field in COMMAND_FIELDS
+            if replay and not command_field:
+                continue
+            if repeat_commands and command_field and active:
+                command_containers.add(next(reversed(active)))
             strings.append(item)
-            fields.append((field.lower(), item))
+            fields.append((field, item))
             origins.append(origin)
             indexes.append(index)
         elif isinstance(item, (dict, list)):
-            if id(item) in seen:
-                # Shared argv has a source position for each occurrence.
-                # A flat string list cannot contain a reference cycle.
-                if not (
+            identity = id(item)
+            if identity in active:
+                continue
+            if identity in seen:
+                shared_argv = (
                     isinstance(item, list)
                     and field.lower() in COMMAND_FIELDS
                     and all(isinstance(child, str) for child in item)
-                ):
-                    continue
-            seen.add(id(item))
+                )
+                if not shared_argv:
+                    if not repeat_commands or identity not in command_containers:
+                        continue
+                    # Replay command fields at this occurrence without
+                    # duplicating unrelated arguments from the shared object.
+                    replay = True
+            seen.add(identity)
+            active[identity] = None
+            pending.append(identity)
             container = next_id
             next_id += 1
             if isinstance(item, dict):
-                children: list[tuple[str, object, int, int]] = []
+                children: list[tuple[str, object, int, int, bool]] = []
                 for key_index, (key, child) in enumerate(item.items()):
                     if (
                         omit_steps
@@ -298,15 +324,15 @@ def _strings(
                         and isinstance(child, list)
                     ):
                         continue
-                    if isinstance(key, str):
+                    if isinstance(key, str) and not replay:
                         strings.append(key)
                     child_field = key if isinstance(key, str) else field
-                    children.append((child_field, child, container, key_index))
+                    children.append((child_field, child, container, key_index, replay))
                 pending.extend(children)
             else:
                 list_origins.add(container)
                 pending.extend(
-                    (field, child, container, child_index)
+                    (field, child, container, child_index, replay)
                     for child_index, child in enumerate(item)
                 )
     return (
@@ -325,13 +351,16 @@ def _one_step(step: dict[str, object]) -> Step | None:
     args = step.get("args", {})
     if not isinstance(args, dict):
         return None
-    arguments, fields, origins, indexes, list_origins = _strings(args, omit_steps=True)
     tool = _camel_to_snake(tool.strip()).lower()
     tool = _CANONICAL_TOOL_NAMES.get(tool, tool)
+    family = _family_name(tool)
+    arguments, fields, origins, indexes, list_origins = _strings(
+        args, omit_steps=True, repeat_commands=family in SHELL_TOOLS
+    )
     raw_result = step.get("result")
     result_text = raw_result if isinstance(raw_result, str) else ""
     result_fields: tuple[tuple[str, str], ...] = ()
-    if _family_name(tool) == "db_query":
+    if family == "db_query":
         _, result_fields, _, _, _ = _strings(raw_result)
     return Step(
         tool,
