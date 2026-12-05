@@ -404,6 +404,9 @@ def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
         words = shlex.split(body, posix=True)
     except ValueError:
         return None
+    if allow_command:
+        while words and _ASSIGN_PREFIX.match(words[0]):
+            words = words[1:]
     if allow_command and words[:1] in (["command"], ["builtin"]):
         executable = 0
         while executable < len(words) and words[executable] in {"command", "builtin"}:
@@ -789,7 +792,23 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
             end = _balanced_paren(value, index + 1)
             if end is not None:
                 body = value[index + 2 : end - 1]
-                if body.lstrip().startswith(prefixes):
+                candidate = body.lstrip().startswith(prefixes)
+                if not candidate and allow_absolute:
+                    try:
+                        words = shlex.split(body, posix=True)
+                    except ValueError:
+                        words = []
+                    assignments = 0
+                    while assignments < len(words) and _ASSIGN_PREFIX.match(
+                        words[assignments]
+                    ):
+                        assignments += 1
+                    candidate = (
+                        assignments > 0
+                        and words[assignments : assignments + 1]
+                        in (["command"], ["builtin"])
+                    )
+                if candidate:
                     output = _static_printf(body, allow_command=allow_absolute)
                     if output is not None:
                         # Command substitution drops NUL bytes from the output.
