@@ -174,9 +174,6 @@ _HEREDOC_REDIRECT = re.compile(
     r"""<<(?P<tabs>-?)[ \t]*(?P<word>(?:'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*"|"""
     r"""\\[^\n]|[^ \t\r\n'"\\();&|<>])+)(?=$|[ \t\r\n();&|<>])"""
 )
-_HEREDOC_SHELL = re.compile(
-    r"(?<![\w.-])(?:" + "|".join(sorted(_SHELLS)) + r")(?![\w.-])"
-)
 _PYTHON_HEREDOC = re.compile(
     r"(?:^|[;&|\n])\s*(?:[\w./]+/)?python(?:3(?:\.\d+)?)?[ \t]+"
     r"<<-?[ \t]*(?P<q>['\"]?)(?P<word>[A-Za-z_]\w*)(?P=q)[ \t]*\n"
@@ -387,11 +384,16 @@ def _apply_printf(
             if cursor >= len(args) and start == 0:
                 return None
             arg = args[cursor] if cursor < len(args) else ""
-            if conversion != "s" and not (
-                conversion == "b" and allow_plain_b and "\\" not in arg
+            if conversion == "s":
+                parts.append(arg)
+            elif (
+                conversion == "b"
+                and allow_plain_b
+                and re.fullmatch(r"(?:[^\\]|\\[0-7]{1,3})*", arg)
             ):
+                parts.append(_decode_printf_escapes(arg))
+            else:
                 return None
-            parts.append(arg)
             cursor += 1
         if cursor == start or cursor >= len(args):
             return "".join(parts)
@@ -402,7 +404,7 @@ def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
         words = shlex.split(body, posix=True)
     except ValueError:
         return None
-    if allow_command and words[:1] == ["command"]:
+    if allow_command and words[:1] in (["command"], ["builtin"]):
         executable = 0
         while executable < len(words) and words[executable] in {"command", "builtin"}:
             wrapper = words[executable]
@@ -654,7 +656,7 @@ def _expand_ansi_c(
                 if any(literal for _, literal in heredocs):
                     # A shell on the command line may execute the redirected input.
                     header = _HEREDOC_REDIRECT.sub("", value[line_start:index])
-                    if not _HEREDOC_SHELL.search(header):
+                    if not _heredoc_command_runs_shell(header):
                         literal_bodies.update(
                             _literal_heredoc_ends(value, index + 1, heredocs)
                         )
@@ -730,6 +732,14 @@ def _literal_heredoc_ends(
         body_start = match.end()
 
 
+def _heredoc_command_runs_shell(header: str) -> bool:
+    tokens, literals = _execution_tokens(header)
+    words = [_restore_shell_word(token, literals) for token in tokens]
+    words = _move_leading_redirects(words, literals)
+    invoked = unwrap_command(words)
+    return bool(invoked and posixpath.basename(invoked[0]).lower() in _SHELLS)
+
+
 def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
     """Replace a static ``$(printf ...)`` with the text printf would write."""
     parts: list[str] = []
@@ -738,7 +748,18 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
     single = False
     double = False
     prefixes = (
-        ("printf", "/", "'/", '"/', "command", "'command", '"command')
+        (
+            "printf",
+            "/",
+            "'/",
+            '"/',
+            "command",
+            "'command",
+            '"command',
+            "builtin",
+            "'builtin",
+            '"builtin',
+        )
         if allow_absolute
         else ("printf",)
     )
@@ -1124,25 +1145,32 @@ def _absorb_words(
 ) -> None:
     """Persist shell assignments into ``known``."""
     index = 0
-    arguments = _argument_indexes(words, literals)
-    start = next(arguments, len(words))
+    arguments = list(_argument_indexes(words, literals))
+    cursor = 0
+    while cursor < len(arguments) and _ASSIGN_WORD.fullmatch(words[arguments[cursor]]):
+        cursor += 1
+    start = arguments[cursor] if cursor < len(arguments) else len(words)
     program = posixpath.basename(words[start]).lower() if start < len(words) else ""
     while program in {"builtin", "command"} and words[start : start + 1] == [program]:
         wrapper = program
-        start = next(arguments, len(words))
+        cursor += 1
         if wrapper == "command":
             while (
-                start < len(words)
-                and literals.get(words[start], words[start]) == "-p"
+                cursor < len(arguments)
+                and literals.get(
+                    words[arguments[cursor]], words[arguments[cursor]]
+                )
+                == "-p"
             ):
-                start = next(arguments, len(words))
-        if words[start : start + 1] == ["--"]:
-            start = next(arguments, len(words))
+                cursor += 1
+        if cursor < len(arguments) and words[arguments[cursor]] == "--":
+            cursor += 1
+        start = arguments[cursor] if cursor < len(arguments) else len(words)
         program = words[start] if start < len(words) else ""
     if program == "local":
         return
     if program in {"export", "declare", "typeset", "readonly"}:
-        words = [words[i] for i in arguments]
+        words = [words[i] for i in arguments[cursor + 1 :]]
         while index < len(words) and words[index].startswith("-"):
             index += 1
     else:
@@ -1698,7 +1726,9 @@ def _hybrid_words(value: str) -> list[str]:
 
 
 def _quoted_hybrid_operand(value: str, words: list[str]) -> bool:
-    return len(words) == 1 and ("'" in value or '"' in value)
+    return len(words) == 1 and (
+        "'" in value or '"' in value or re.search(r"\\[ \t]", value) is not None
+    )
 
 
 def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
@@ -1710,7 +1740,12 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     second = spaced.split(maxsplit=1)
     head = second[0] if second else ""
     operand_words = (
-        _hybrid_words(spaced) if len(second) == 2 or "'" in spaced or '"' in spaced else []
+        _hybrid_words(spaced)
+        if len(second) == 2
+        or "'" in spaced
+        or '"' in spaced
+        or re.search(r"\\[ \t]", spaced)
+        else []
     )
     if _hybrid_script_head(operand_words) in _READERS:
         return None
