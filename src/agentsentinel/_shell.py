@@ -387,25 +387,24 @@ def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
         words = shlex.split(body, posix=True)
     except ValueError:
         return None
-    if (
-        allow_command
-        and len(words) >= 2
-        and words[0] == "command"
-        and words[1].startswith("/")
-    ):
-        words = words[1:]
+    if allow_command and words[:1] == ["command"]:
+        executable = 2 if words[1:2] == ["--"] else 1
+        if executable < len(words) and words[executable].startswith("/"):
+            words = words[executable:]
     if len(words) < 2 or posixpath.basename(words[0]) != "printf":
         return None
     return _apply_printf(_decode_printf_escapes(words[1]), words[2:])
 
 
 _CASE_IN_TEXT = r"(?P<gap>[ \t\r\n]+(?:#[^\n]*\n[ \t\r\n]*)*)in(?=$|[ \t\r\n();&|<>])"
-_CASE_HEADER = re.compile(
-    r"""case[ \t]+(?:[^ \t\r\n"'\\();&|<>]|\\[^\n]|'[^']*'|"(?:[^"\\]|\\.)*")+"""
-    + _CASE_IN_TEXT
+_CASE_WORD_PART = (
+    r"""(?:[^ \t\r\n$"'\\();&|<>]|\\[^\n]|'[^']*'|"(?:[^"\\]|\\.)*"|\$(?!\())"""
 )
-_CASE_SUBJECT = re.compile(r"case[ \t]+\$\(")
-_CASE_IN = re.compile(_CASE_IN_TEXT)
+_CASE_HEADER = re.compile(r"case[ \t]+" + _CASE_WORD_PART + "+" + _CASE_IN_TEXT)
+_CASE_SUB_NEXT = _CASE_WORD_PART + r"*\$\("
+_CASE_SUBJECT = re.compile(r"case[ \t]+" + _CASE_SUB_NEXT)
+_CASE_SUB_CONTINUATION = re.compile(_CASE_SUB_NEXT)
+_CASE_SUB_END = re.compile(_CASE_WORD_PART + "*" + _CASE_IN_TEXT)
 _CASE_COMMENT = re.compile(r"#[^\n]*")
 _CASE_END = re.compile(r"esac(?=$|[ \t\r\n);&|<>])")
 _BACKTICK_BODY = re.compile(r"`((?:[^`\\]|\\.)*)`", re.DOTALL)
@@ -525,8 +524,12 @@ def _balanced_paren(
             word_start = command_start = True
             continue
         if char == ")" and case_subjects and case_subjects[-1] == depth:
+            if continuation := _CASE_SUB_CONTINUATION.match(value, index + 1):
+                index = continuation.end()
+                word_start = command_start = True
+                continue
             case_subjects.pop()
-            header = _CASE_IN.match(value, index + 1)
+            header = _CASE_SUB_END.match(value, index + 1)
             if header is not None:
                 depth -= 1
         if header is not None:
@@ -643,7 +646,9 @@ def _expand_ansi_c(value: str, *, strip_comments: bool = False) -> str:
                 decoded.append(value[cursor])
                 cursor += 1
             if closed:
-                parts.append(_quote_expansion("".join(decoded), double_quoted=False))
+                # Bash discards the rest of this quoted segment after a NUL.
+                literal = "".join(decoded).partition("\0")[0]
+                parts.append(_quote_expansion(literal, double_quoted=False))
                 word_start = False
                 index = cursor
                 continue
@@ -1041,13 +1046,18 @@ def _absorb_words(
 ) -> None:
     """Persist shell assignments into ``known``."""
     index = 0
-    start = next(_argument_indexes(words, literals), len(words))
+    arguments = _argument_indexes(words, literals)
+    start = next(arguments, len(words))
     program = posixpath.basename(words[start]).lower() if start < len(words) else ""
+    if start < len(words) and words[start] in {"builtin", "command"}:
+        start = next(arguments, len(words))
+        if words[start : start + 1] == ["--"]:
+            start = next(arguments, len(words))
+        program = words[start] if start < len(words) else ""
     if program == "local":
         return
     if program in {"export", "declare", "typeset"}:
-        operands = words[start + 1 :]
-        words = [operands[i] for i in _argument_indexes(operands, literals)]
+        words = [words[i] for i in arguments]
         while index < len(words) and words[index].startswith("-"):
             index += 1
     else:
@@ -1639,7 +1649,7 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
         tail.append(item)
     else:
         script_start = len(items)
-    if spaced and not path_or_option and not _single_shell_word(spaced):
+    if spaced.strip(" \t") and not path_or_option and not _single_shell_word(spaced):
         # A later standalone operand supports grouping the spaced value
         # with the reader. A standalone word past a reader script belongs
         # to the remaining entries, so it cannot justify grouping.
@@ -2005,7 +2015,7 @@ def _run_list(
     *,
     persist_dir: bool,
     bind: bool,
-    executed: list[_Pipeline] | None = None,
+    executed: list[_Piece] | None = None,
 ) -> bool:
     ok = True
     start = 0
@@ -2018,8 +2028,6 @@ def _run_list(
         prev = ";"
         for term, pipeline in items[start : end + 1]:
             if (prev != "&&" or ok) and (prev != "||" or not ok):
-                if executed is not None:
-                    executed.append(pipeline)
                 ok = _run_pipeline(
                     pipeline,
                     list_dirs,
@@ -2028,6 +2036,7 @@ def _run_list(
                     literals,
                     persist_dir=persist_dir,
                     bind=bind,
+                    executed=executed,
                 )
             prev = term
         if background:
@@ -2038,23 +2047,26 @@ def _run_list(
 
 
 def _literal_group_noops(
-    executed: list[_Pipeline],
+    stages: list[_Piece],
     commands: list[tuple[list[str], str]],
     literals: dict[str, str],
     known: dict[str, str],
 ) -> bool:
-    stages = [piece for pipeline in executed for piece in pipeline.pieces]
     if commands and len(commands) == len(stages) and all(
-        piece.kind == "cmd" and not piece.pipe_stderr for piece in stages
+        piece.kind == "cmd" for piece in stages
     ):
-        sources = [_move_leading_redirects(piece.words, literals) for piece in stages]
-    elif len(commands) == 1:
-        sources = [[]]
-    else:
-        return False
-    return all(
-        _literal_noop(words, tokens, literals, known)
-        for (words, _), tokens in zip(commands, sources, strict=True)
+        # The implicit 2>&1 added for |& does not open a file.
+        return all(
+            _literal_noop(
+                words[:-2] if piece.pipe_stderr else words,
+                _move_leading_redirects(piece.words, literals),
+                literals,
+                known,
+            )
+            for (words, _), piece in zip(commands, stages, strict=True)
+        )
+    return len(commands) == 1 and _literal_noop(
+        commands[0][0], [], literals, known
     )
 
 
@@ -2089,6 +2101,7 @@ def _run_pipeline(
     *,
     persist_dir: bool,
     bind: bool,
+    executed: list[_Piece] | None = None,
 ) -> bool:
     multi = len(pipeline.pieces) > 1
     target = dirs if persist_dir and not multi else _copy_dirs(dirs)
@@ -2098,6 +2111,9 @@ def _run_pipeline(
     for piece in pipeline.pieces:
         previous = len(out)
         tokens = piece.words
+        # A redirect-free group contributes its executed body stages.
+        if executed is not None and (piece.kind == "cmd" or tokens):
+            executed.append(piece)
         if piece.kind == "cmd":
             tokens = _move_leading_redirects(tokens, literals)
         words = [
@@ -2123,7 +2139,11 @@ def _run_pipeline(
                     # The group opens the file before any command in its body runs.
                     out.append(([":", option, value], group_dirs.cwd))
             previous = len(out)
-            executed: list[_Pipeline] | None = [] if group_stderr else None
+            body_stages: list[_Piece] | None = None
+            if group_stderr:
+                body_stages = []
+            elif not tokens:
+                body_stages = executed
             last = _run_list(
                 piece.body,
                 group_dirs,
@@ -2132,10 +2152,10 @@ def _run_pipeline(
                 literals,
                 persist_dir=True,
                 bind=True,
-                executed=executed,
+                executed=body_stages,
             )
-            if executed is not None and not _literal_group_noops(
-                executed, out[previous:], literals, group_dirs.assignments
+            if group_stderr and body_stages is not None and not _literal_group_noops(
+                body_stages, out[previous:], literals, group_dirs.assignments
             ):
                 # The group opens its stderr file before the body runs.
                 out.insert(
@@ -2233,8 +2253,9 @@ def _run_simple(
                     start = next(_argument_indexes(tokens, literals), len(args))
                     # Keep outer redirect evidence when reparsing the eval body.
                     for index, token in enumerate(tokens[:-1]):
-                        if args[index] in _WRITE_REDIRECTS | {"&>>"} and _is_redirect(
-                            token, literals
+                        if (
+                            args[index] in _WRITE_REDIRECTS | {"&>>", "<", "<>"}
+                            and _is_redirect(token, literals)
                         ):
                             args[index + 1] = shlex.quote(args[index + 1])
                 else:
