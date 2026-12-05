@@ -170,6 +170,13 @@ _COMPRESS_SUFFIX = {"gzip": ".gz", "bzip2": ".bz2", "xz": ".xz", "zstd": ".zst"}
 _WINDOWS_PATH = re.compile(r"[A-Za-z]:\\(?:[^\\/\s\"']+\\)*[^\\/\s\"']*")
 _SHELL_NAME = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 _SHELL_WORD_BREAKS = frozenset(_SEPARATORS + " \t\r<>")
+_HEREDOC_REDIRECT = re.compile(
+    r"""<<(?P<tabs>-?)[ \t]*(?P<word>(?:'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*"|"""
+    r"""\\[^\n]|[^ \t\r\n'"\\();&|<>])+)(?=$|[ \t\r\n();&|<>])"""
+)
+_HEREDOC_SHELL = re.compile(
+    r"(?<![\w.-])(?:" + "|".join(sorted(_SHELLS)) + r")(?![\w.-])"
+)
 _PYTHON_HEREDOC = re.compile(
     r"(?:^|[;&|\n])\s*(?:[\w./]+/)?python(?:3(?:\.\d+)?)?[ \t]+"
     r"<<-?[ \t]*(?P<q>['\"]?)(?P<word>[A-Za-z_]\w*)(?P=q)[ \t]*\n"
@@ -357,29 +364,37 @@ def _decode_printf_escapes(value: str) -> str:
     return "".join(parts)
 
 
-def _apply_printf(fmt: str, args: list[str]) -> str | None:
-    """``%s``, ``%%``, and already-decoded escapes. Other conversions stay unknown."""
+def _apply_printf(
+    fmt: str, args: list[str], *, allow_plain_b: bool = False
+) -> str | None:
+    """Render supported conversions, repeating the format for surplus arguments."""
     parts: list[str] = []
-    index = 0
     cursor = 0
-    while index < len(fmt):
-        if fmt[index] != "%":
-            parts.append(fmt[index])
-            index += 1
-            continue
-        if index + 1 < len(fmt) and fmt[index + 1] == "%":
-            parts.append("%")
+    while True:
+        start = cursor
+        index = 0
+        while index < len(fmt):
+            if fmt[index] != "%":
+                parts.append(fmt[index])
+                index += 1
+                continue
+            conversion = fmt[index + 1 : index + 2]
             index += 2
-            continue
-        if index + 1 < len(fmt) and fmt[index + 1] == "s":
-            if cursor >= len(args):
+            if conversion == "%":
+                parts.append("%")
+                continue
+            # A partial repeat supplies empty strings for its missing operands.
+            if cursor >= len(args) and start == 0:
                 return None
-            parts.append(args[cursor])
+            arg = args[cursor] if cursor < len(args) else ""
+            if conversion != "s" and not (
+                conversion == "b" and allow_plain_b and "\\" not in arg
+            ):
+                return None
+            parts.append(arg)
             cursor += 1
-            index += 2
-            continue
-        return None
-    return "".join(parts)
+        if cursor == start or cursor >= len(args):
+            return "".join(parts)
 
 
 def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
@@ -388,18 +403,25 @@ def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
     except ValueError:
         return None
     if allow_command and words[:1] == ["command"]:
-        executable = 1
-        while words[executable : executable + 1] == ["-p"]:
+        executable = 0
+        while executable < len(words) and words[executable] in {"command", "builtin"}:
+            wrapper = words[executable]
             executable += 1
-        if words[executable : executable + 1] == ["--"]:
-            executable += 1
+            if wrapper == "command":
+                while words[executable : executable + 1] == ["-p"]:
+                    executable += 1
+            if words[executable : executable + 1] == ["--"]:
+                executable += 1
         if executable < len(words) and (
-            words[executable] == "printf" or words[executable].startswith("/")
+            words[executable] == "printf"
+            or (wrapper == "command" and words[executable].startswith("/"))
         ):
             words = words[executable:]
     if len(words) < 2 or posixpath.basename(words[0]) != "printf":
         return None
-    return _apply_printf(_decode_printf_escapes(words[1]), words[2:])
+    return _apply_printf(
+        _decode_printf_escapes(words[1]), words[2:], allow_plain_b=allow_command
+    )
 
 
 _CASE_IN_TEXT = r"(?P<gap>[ \t\r\n]+(?:#[^\n]*\n[ \t\r\n]*)*)in(?=$|[ \t\r\n();&|<>])"
@@ -568,7 +590,9 @@ def _balanced_paren(
     return None
 
 
-def _expand_ansi_c(value: str, *, strip_comments: bool = False) -> str:
+def _expand_ansi_c(
+    value: str, *, strip_comments: bool = False, skip_literal_heredocs: bool = False
+) -> str:
     """Turn ``$'...'`` into a quoted literal bash would have produced."""
     parts: list[str] = []
     index = 0
@@ -579,7 +603,13 @@ def _expand_ansi_c(value: str, *, strip_comments: bool = False) -> str:
     substitution_end = 0
     substitution_comments: dict[int, int] = {}
     substitution_quotes: dict[int, bool] = {}
+    heredocs: list[tuple[re.Pattern[str], bool]] = []
+    literal_bodies: dict[int, int] = {}
+    line_start = 0
     while index < length:
+        if body_end := literal_bodies.get(index):
+            index = line_start = body_end
+            continue
         char = value[index]
         if index in substitution_comments:
             index = substitution_comments[index]
@@ -619,6 +649,27 @@ def _expand_ansi_c(value: str, *, strip_comments: bool = False) -> str:
                 parts.append(value[index:end])
             index = end
             continue
+        if skip_literal_heredocs and not double:
+            if char == "\n":
+                if any(literal for _, literal in heredocs):
+                    # A shell on the command line may execute the redirected input.
+                    header = _HEREDOC_REDIRECT.sub("", value[line_start:index])
+                    if not _HEREDOC_SHELL.search(header):
+                        literal_bodies.update(
+                            _literal_heredoc_ends(value, index + 1, heredocs)
+                        )
+                heredocs.clear()
+                line_start = index + 1
+            elif (
+                char == "<"
+                and value[index - 1 : index] != "<"
+                and (redirect := _HEREDOC_REDIRECT.match(value, index))
+            ):
+                word = redirect["word"]
+                delimiter = shlex.split(word)[0]
+                tabs = r"\t*" if redirect["tabs"] else ""
+                terminator = re.compile(rf"(?m)^{tabs}{re.escape(delimiter)}(?:\n|$)")
+                heredocs.append((terminator, any(char in word for char in "'\"\\")))
         if double and index >= substitution_end and value.startswith("$(", index):
             # A quoted substitution starts a new shell context. Remove its
             # comments before their quotes reach the later expansion passes.
@@ -664,6 +715,19 @@ def _expand_ansi_c(value: str, *, strip_comments: bool = False) -> str:
         word_start = not double and char in _SHELL_WORD_BREAKS
         index += 1
     return "".join(parts)
+
+
+def _literal_heredoc_ends(
+    value: str, body_start: int, heredocs: list[tuple[re.Pattern[str], bool]]
+) -> Iterator[tuple[int, int]]:
+    """Locate complete heredoc bodies in the order of their redirects."""
+    for terminator, literal in heredocs:
+        match = terminator.search(value, body_start)
+        if match is None:
+            break
+        if literal and match.end() > body_start:
+            yield body_start, match.end()
+        body_start = match.end()
 
 
 def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
@@ -779,7 +843,9 @@ def _expand_braces_and_classes(value: str) -> str:
 def _textual_expansions(value: str) -> str:
     """Expansions bash performs before the program sees the word."""
     return _expand_braces_and_classes(
-        _expand_printf_subs(_expand_ansi_c(_fold_windows_paths(value)))
+        _expand_printf_subs(
+            _expand_ansi_c(_fold_windows_paths(value), skip_literal_heredocs=True)
+        )
     )
 
 
@@ -1075,7 +1141,7 @@ def _absorb_words(
         program = words[start] if start < len(words) else ""
     if program == "local":
         return
-    if program in {"export", "declare", "typeset"}:
+    if program in {"export", "declare", "typeset", "readonly"}:
         words = [words[i] for i in arguments]
         while index < len(words) and words[index].startswith("-"):
             index += 1
@@ -1094,6 +1160,8 @@ def _absorb_words(
     for word in words[index:]:
         match = _ASSIGN_WORD.fullmatch(word)
         if match is None:
+            if program == "export" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word):
+                continue
             break
         name, operator, value = match.groups()
         raw = _expand_names(value, known)
@@ -1668,7 +1736,8 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
         tail.append(item)
     else:
         script_start = len(items)
-    if spaced.strip() and not path_or_option and not _single_shell_word(spaced):
+    operand_text = operand_words[0] if quoted_operand else spaced
+    if operand_text.strip() and not path_or_option and not _single_shell_word(spaced):
         # A later standalone operand supports grouping the spaced value
         # with the reader. A standalone word past a reader script belongs
         # to the remaining entries, so it cannot justify grouping.
@@ -2280,7 +2349,8 @@ def _run_simple(
                     # Keep outer redirect evidence when reparsing the eval body.
                     for index, token in enumerate(tokens[:-1]):
                         if (
-                            args[index] in _WRITE_REDIRECTS | {"&>>", "<", "<>", "<<<"}
+                            args[index]
+                            in _WRITE_REDIRECTS | {"&>>", "<", "<>", "<<", "<<<"}
                             and _is_redirect(token, literals)
                         ):
                             args[index + 1] = shlex.quote(args[index + 1])
