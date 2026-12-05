@@ -388,8 +388,14 @@ def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
     except ValueError:
         return None
     if allow_command and words[:1] == ["command"]:
-        executable = 2 if words[1:2] == ["--"] else 1
-        if executable < len(words) and words[executable].startswith("/"):
+        executable = 1
+        while words[executable : executable + 1] == ["-p"]:
+            executable += 1
+        if words[executable : executable + 1] == ["--"]:
+            executable += 1
+        if executable < len(words) and (
+            words[executable] == "printf" or words[executable].startswith("/")
+        ):
             words = words[executable:]
     if len(words) < 2 or posixpath.basename(words[0]) != "printf":
         return None
@@ -397,8 +403,11 @@ def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
 
 
 _CASE_IN_TEXT = r"(?P<gap>[ \t\r\n]+(?:#[^\n]*\n[ \t\r\n]*)*)in(?=$|[ \t\r\n();&|<>])"
+_BACKTICK_CONTENT = r"(?:[^`\\]|\\[\s\S])*"
+_BACKTICK_BODY = re.compile(rf"`({_BACKTICK_CONTENT})`")
 _CASE_WORD_PART = (
-    r"""(?:[^ \t\r\n$"'\\();&|<>]|\\[^\n]|'[^']*'|"(?:[^"\\]|\\.)*"|\$(?!\())"""
+    r"""(?:[^ \t\r\n$"'`\\();&|<>]|\\[\s\S]|'[^']*'|"(?:[^"\\]|\\.)*"|\$(?!\()|"""
+    rf"`{_BACKTICK_CONTENT}`)"
 )
 _CASE_HEADER = re.compile(r"case[ \t]+" + _CASE_WORD_PART + "+" + _CASE_IN_TEXT)
 _CASE_SUB_NEXT = _CASE_WORD_PART + r"*\$\("
@@ -407,7 +416,6 @@ _CASE_SUB_CONTINUATION = re.compile(_CASE_SUB_NEXT)
 _CASE_SUB_END = re.compile(_CASE_WORD_PART + "*" + _CASE_IN_TEXT)
 _CASE_COMMENT = re.compile(r"#[^\n]*")
 _CASE_END = re.compile(r"esac(?=$|[ \t\r\n);&|<>])")
-_BACKTICK_BODY = re.compile(r"`((?:[^`\\]|\\.)*)`", re.DOTALL)
 
 
 def _balanced_paren(
@@ -666,7 +674,9 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
     single = False
     double = False
     prefixes = (
-        ("printf", "/", "'/", '\"/', "command") if allow_absolute else ("printf",)
+        ("printf", "/", "'/", '"/', "command", "'command", '"command')
+        if allow_absolute
+        else ("printf",)
     )
     while index < length:
         char = value[index]
@@ -697,6 +707,8 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
                 if body.lstrip().startswith(prefixes):
                     output = _static_printf(body, allow_command=allow_absolute)
                     if output is not None:
+                        # Command substitution drops NUL bytes from the output.
+                        output = output.replace("\0", "")
                         parts.append(_quote_expansion(output, double))
                         index = end
                         continue
@@ -1049,8 +1061,15 @@ def _absorb_words(
     arguments = _argument_indexes(words, literals)
     start = next(arguments, len(words))
     program = posixpath.basename(words[start]).lower() if start < len(words) else ""
-    if start < len(words) and words[start] in {"builtin", "command"}:
+    while program in {"builtin", "command"} and words[start : start + 1] == [program]:
+        wrapper = program
         start = next(arguments, len(words))
+        if wrapper == "command":
+            while (
+                start < len(words)
+                and literals.get(words[start], words[start]) == "-p"
+            ):
+                start = next(arguments, len(words))
         if words[start : start + 1] == ["--"]:
             start = next(arguments, len(words))
         program = words[start] if start < len(words) else ""
@@ -1649,7 +1668,7 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
         tail.append(item)
     else:
         script_start = len(items)
-    if spaced.strip(" \t") and not path_or_option and not _single_shell_word(spaced):
+    if spaced.strip() and not path_or_option and not _single_shell_word(spaced):
         # A later standalone operand supports grouping the spaced value
         # with the reader. A standalone word past a reader script belongs
         # to the remaining entries, so it cannot justify grouping.
@@ -2080,7 +2099,14 @@ def _literal_noop(
     operands = body[1:]
     if operands and tokens:
         operands = [_expand_names(word, known) for word in tokens[-len(operands):]]
-    for word in operands:
+    remaining = iter(operands)
+    for word in remaining:
+        operator = literals.get(word, word)
+        if operator == ">&" and isinstance(operator, _DescriptorRedirect):
+            descriptor = next(remaining, "")
+            if descriptor.isascii() and descriptor.isdecimal():
+                continue
+            return False
         if _is_redirect(word, literals) or "__procsub__" in word:
             return False
         # Protected text was literal before quote removal.
@@ -2254,7 +2280,7 @@ def _run_simple(
                     # Keep outer redirect evidence when reparsing the eval body.
                     for index, token in enumerate(tokens[:-1]):
                         if (
-                            args[index] in _WRITE_REDIRECTS | {"&>>", "<", "<>"}
+                            args[index] in _WRITE_REDIRECTS | {"&>>", "<", "<>", "<<<"}
                             and _is_redirect(token, literals)
                         ):
                             args[index + 1] = shlex.quote(args[index + 1])
