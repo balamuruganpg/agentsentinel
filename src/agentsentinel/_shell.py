@@ -1798,6 +1798,14 @@ def _quoted_hybrid_operand(value: str, words: list[str]) -> bool:
     )
 
 
+def _skip_leading_blank_lines(lines: list[str]) -> list[str]:
+    """Drop leading blank lines before recognizing a multiline script shape."""
+    first = 0
+    while first < len(lines) and not lines[first].strip():
+        first += 1
+    return lines[first:]
+
+
 def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     """Recognize an initial executable and operand followed by argv elements."""
     first = items[0].split(maxsplit=1)
@@ -1957,13 +1965,18 @@ def _command_inputs(step: Step) -> Iterator[str | list[str]]:
             if _single_shell_word(items[0]):
                 yield items
                 continue
-            if hybrid := _hybrid_argv(items):
+            hybrid_items = (
+                _skip_leading_blank_lines(items)
+                if entries[0][1] == "script"
+                else items
+            )
+            if len(hybrid_items) >= 2 and (hybrid := _hybrid_argv(hybrid_items)):
                 argv, scripts = hybrid
                 yield argv
                 yield from scripts
                 continue
         if len(items) == 1 and entries[0][1] == "script" and "\n" in items[0]:
-            lines = items[0].splitlines()
+            lines = _skip_leading_blank_lines(items[0].splitlines())
             if len(lines) >= 2 and (hybrid := _hybrid_argv(lines)):
                 argv, scripts = hybrid
                 yield argv
