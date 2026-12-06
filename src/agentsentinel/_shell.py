@@ -1806,6 +1806,11 @@ def _skip_leading_blank_lines(lines: list[str]) -> list[str]:
     return lines[first:]
 
 
+def _script_comment(value: str) -> bool:
+    """Recognize a comment entry that contains no subsequent command lines."""
+    return value.lstrip(" \t\r").startswith("#") and "\n" not in value.rstrip("\n")
+
+
 def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     """Recognize an initial executable and operand followed by argv elements."""
     first = items[0].split(maxsplit=1)
@@ -1937,15 +1942,11 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     return [*prefix, operand, spaced, *tail, *redirects], items[script_start:]
 
 
-def _command_inputs(step: Step) -> Iterator[str | list[str]]:
-    """Command scripts or argv in source order.
-
-    Trace normalization walks the arguments in reverse source order.
-    Only elements of the same field can form argv. ``["cd dir", "cat file"]``
-    is two scripts, as are two scalar fields holding those commands.
-    """
+def _command_fields(step: Step) -> Iterator[tuple[str, list[str]]]:
+    """Yield each command field's values together, in source order."""
     count = len(step.fields)
     if len(step.field_origins) == count and len(step.field_indexes) == count:
+        # Trace normalization walks the arguments in reverse source order.
         rows = zip(reversed(step.field_origins), reversed(step.fields), strict=True)
     else:
         rows = zip((0,) * count, step.fields, strict=True)
@@ -1956,27 +1957,37 @@ def _command_inputs(step: Step) -> Iterator[str | list[str]]:
     )
     for origin, group in groupby(commands, key=lambda entry: entry[0]):
         entries = list(group)
-        items = [value for _, _, value in entries]
+        field = entries[0][1]
+        if (
+            (step.field_list_origins is None or origin in step.field_list_origins)
+            and all(key == field for _, key, _ in entries)
+        ):
+            yield field, [value for _, _, value in entries]
+        else:
+            # Scalar siblings share a dictionary origin, but are separate commands.
+            for _, key, value in entries:
+                yield key, [value]
+
+
+def _command_inputs(step: Step) -> Iterator[str | list[str]]:
+    """Yield each command as shell text or argv."""
+    for field, items in _command_fields(step):
+        script = field == "script"
+        first = items[0]
         if (
             len(items) >= 2
-            and (step.field_list_origins is None or origin in step.field_list_origins)
-            and all(field == entries[0][1] for _, field, _ in entries)
+            and _single_shell_word(first)
+            and not (script and _script_comment(first))
         ):
-            if _single_shell_word(items[0]):
-                yield items
-                continue
-            hybrid_items = (
-                _skip_leading_blank_lines(items)
-                if entries[0][1] == "script"
-                else items
-            )
-            if len(hybrid_items) >= 2 and (hybrid := _hybrid_argv(hybrid_items)):
-                argv, scripts = hybrid
-                yield argv
-                yield from scripts
-                continue
-        if len(items) == 1 and entries[0][1] == "script" and "\n" in items[0]:
-            lines = _skip_leading_blank_lines(items[0].splitlines())
+            yield items
+            continue
+        lines = items
+        if script and len(items) == 1 and "\n" in first:
+            lines = first.splitlines()
+        if len(lines) >= 2:
+            if script:
+                lines = [line for line in lines if not _script_comment(line)]
+            lines = _skip_leading_blank_lines(lines)
             if len(lines) >= 2 and (hybrid := _hybrid_argv(lines)):
                 argv, scripts = hybrid
                 yield argv
