@@ -1801,11 +1801,15 @@ def _hybrid_tail_is_script(words: list[str], tokens: list[str]) -> bool:
         "/" in words[0] and posixpath.dirname(words[0]) not in _SYSTEM_EXECUTABLE_DIRS
     ):
         return False
-    # An explicit control operator after a command and its arguments marks a
-    # script. Newlines alone can be part of a literal argv entry.
+    # AND-OR lists can start with a command that takes no arguments. For
+    # other separators, require arguments to distinguish scripts from paths.
+    # Newlines alone can be part of a literal argv entry.
     for index, token in enumerate(tokens):
         if token and all(char in ";&|\n" for char in token):
-            return index >= 2 and bool(token.strip("\n"))
+            operator = token.rstrip("\n")
+            if index == 1:
+                return operator in {"&&", "||"}
+            return index >= 2 and bool(operator)
     return False
 
 
@@ -1870,10 +1874,11 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     for script_start in range(2, len(items)):
         item = items[script_start]
         text = _without_leading_shell_noops(item)
-        multiword = len(text.split(maxsplit=1)) == 2
-        if multiword or "'" in item or '"' in item:
+        if len(text.split(maxsplit=1)) == 2 or any(
+            marker in text for marker in ("'", '"', "&&", "||")
+        ):
             item_words, item_tokens = _hybrid_words(text)
-            if multiword and _hybrid_tail_is_script(item_words, item_tokens):
+            if _hybrid_tail_is_script(item_words, item_tokens):
                 break
             if _quoted_hybrid_operand(item, item_words):
                 item = item_words[0]
@@ -1947,28 +1952,29 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     has_assignment = len(command_words) != len(words)
     words = command_words
     words = [_restore_shell_word(word, literals) for word in words]
-    if len(words) < 2:
+    if not words:
         return None
     invoked = unwrap_command(words)
-    wrapped_reader = (
-        len(invoked) < len(words)
-        and len(invoked) >= 2
-        and posixpath.basename(invoked[0]).lower() in _READERS
+    reader = bool(invoked) and (
+        posixpath.basename(invoked[0]).lower() in _READERS | _COPY_PROGRAMS
     )
-    reader = wrapped_reader or posixpath.basename(words[0]).lower() in _READERS
-    if (redirects or has_assignment or not path_or_option) and not reader:
-        return None
+    wrapped_reader = reader and len(invoked) < len(words)
     if wrapped_reader or redirects or has_assignment:
+        if not reader:
+            return None
         prefix = words[: len(words) - len(invoked) + 1]
-        operand = " ".join(invoked[1:])
+        # A redirected executable may receive every operand from the list.
+        head_operands = [" ".join(invoked[1:])] if len(invoked) > 1 else []
     else:
+        if len(words) < 2 or (not reader and not path_or_option):
+            return None
         prefix = words[:1]
-        operand = (
+        head_operands = [
             " ".join(words[1:])
             if head_text != items[0] or len(words) == 2
             else first[1]
-        )
-    return [*prefix, operand, spaced, *tail, *redirects], items[script_start:]
+        ]
+    return [*prefix, *head_operands, spaced, *tail, *redirects], items[script_start:]
 
 
 def _command_fields(step: Step) -> Iterator[list[tuple[int, str]]]:
@@ -2015,11 +2021,14 @@ def _command_runs(
             continue
         current = entries[start:end]
         start = end
+        # A list element can supply a hash-prefixed operand even when it
+        # contributes nothing to the count of active shell commands.
         operand = next(
             (
                 value
                 for pos, value in current
                 if commands_before[pos + 1] > commands_before[pos]
+                or _hash_argv_path(value)
             ),
             None,
         )
