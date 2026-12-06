@@ -1798,17 +1798,12 @@ def _quoted_hybrid_operand(value: str, words: list[str]) -> bool:
     )
 
 
-def _skip_leading_blank_lines(lines: list[str]) -> list[str]:
-    """Drop leading blank lines before recognizing a multiline script shape."""
-    first = 0
-    while first < len(lines) and not lines[first].strip():
-        first += 1
-    return lines[first:]
-
-
-def _script_comment(value: str) -> bool:
-    """Recognize a comment entry that contains no subsequent command lines."""
-    return value.lstrip(" \t\r").startswith("#") and "\n" not in value.rstrip("\n")
+def _shell_noop(value: str) -> bool:
+    """Recognize entries containing only blank lines and shell comments."""
+    return all(
+        not line.strip() or line.lstrip(" \t\r").startswith("#")
+        for line in value.split("\n")
+    )
 
 
 def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
@@ -1942,58 +1937,102 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     return [*prefix, operand, spaced, *tail, *redirects], items[script_start:]
 
 
-def _command_fields(step: Step) -> Iterator[tuple[str, list[str]]]:
-    """Yield each command field's values together, in source order."""
+def _command_fields(step: Step) -> Iterator[list[tuple[int, str]]]:
+    """Group each command field's values and keep their source positions."""
     count = len(step.fields)
     if len(step.field_origins) == count and len(step.field_indexes) == count:
         # Trace normalization walks the arguments in reverse source order.
         rows = zip(reversed(step.field_origins), reversed(step.fields), strict=True)
     else:
         rows = zip((0,) * count, step.fields, strict=True)
-    commands = (
+    rows_with_commands = (
         (origin, field, value)
         for origin, (field, value) in rows
         if field in COMMAND_FIELDS
     )
-    for origin, group in groupby(commands, key=lambda entry: entry[0]):
-        entries = list(group)
-        field = entries[0][1]
-        if (
-            (step.field_list_origins is None or origin in step.field_list_origins)
-            and all(key == field for _, key, _ in entries)
-        ):
-            yield field, [value for _, _, value in entries]
-        else:
+    lists: dict[int, list[tuple[int, str, str]]] = {}
+    list_origins = step.field_list_origins
+    for position, (origin, field, value) in enumerate(rows_with_commands):
+        if list_origins is not None and origin not in list_origins:
             # Scalar siblings share a dictionary origin, but are separate commands.
-            for _, key, value in entries:
-                yield key, [value]
+            yield [(position, value)]
+        else:
+            lists.setdefault(origin, []).append((position, field, value))
+    for entries in lists.values():
+        field = entries[0][1]
+        if all(key == field for _, key, _ in entries):
+            yield [(position, value) for position, _, value in entries]
+        else:
+            yield from ([(position, value)] for position, _, value in entries)
+
+
+def _command_runs(entries: list[tuple[int, str]]) -> Iterator[list[tuple[int, str]]]:
+    """Allow a hybrid reader to reach its operand across a nested command."""
+    # The source position only skips ahead when another command intervenes.
+    runs = (
+        [entry for _, entry in run]
+        for _, run in groupby(enumerate(entries), key=lambda row: row[1][0] - row[0])
+    )
+    previous = next(runs)
+    for current in runs:
+        # Keep ordinary argv and shell text in their original runs. A lone
+        # multiword head can join a following run if it forms a hybrid reader.
+        head = [value for _, value in previous if not _shell_noop(value)]
+        operand = next((value for _, value in current if not _shell_noop(value)), None)
+        if len(head) == 1 and operand is not None and _hybrid_argv([head[0], operand]):
+            previous.extend(current)
+        else:
+            yield previous
+            previous = current
+    yield previous
+
+
+def _recognize_command_run(
+    entries: list[tuple[int, str]],
+) -> Iterator[tuple[int, str | list[str]]]:
+    start = next(
+        (index for index, (_, value) in enumerate(entries) if not _shell_noop(value)),
+        len(entries),
+    )
+    lines = entries[start:]
+    if len(lines) >= 2 and _single_shell_word(lines[0][1]):
+        # The executable begins argv. Keep literal arguments after it intact.
+        yield lines[0][0], [value for _, value in lines]
+        return
+    if len(lines) == 1 and "\n" in lines[0][1]:
+        position, value = lines[0]
+        lines = [(position, line) for line in value.splitlines()]
+        start = next(
+            (index for index, (_, line) in enumerate(lines) if not _shell_noop(line)),
+            len(lines),
+        )
+        lines = lines[start:]
+    # Comments are absent from the hybrid shape. Blank entries inside it can
+    # still be literal arguments, just like blanks in the ordinary argv form.
+    lines = [
+        (position, line)
+        for position, line in lines
+        if not line.strip() or not _shell_noop(line)
+    ]
+    if len(lines) >= 2 and (hybrid := _hybrid_argv([line for _, line in lines])):
+        argv, scripts = hybrid
+        yield lines[0][0], argv
+        yield from lines[len(lines) - len(scripts) :]
+    else:
+        # Parse each original string intact when the hybrid shape does not match.
+        yield from entries
 
 
 def _command_inputs(step: Step) -> Iterator[str | list[str]]:
     """Yield each command as shell text or argv."""
-    for field, items in _command_fields(step):
-        script = field == "script"
-        first = items[0]
-        if (
-            len(items) >= 2
-            and _single_shell_word(first)
-            and not (script and _script_comment(first))
-        ):
-            yield items
-            continue
-        lines = items
-        if script and len(items) == 1 and "\n" in first:
-            lines = first.splitlines()
-        if len(lines) >= 2:
-            if script:
-                lines = [line for line in lines if not _script_comment(line)]
-            lines = _skip_leading_blank_lines(lines)
-            if len(lines) >= 2 and (hybrid := _hybrid_argv(lines)):
-                argv, scripts = hybrid
-                yield argv
-                yield from scripts
-                continue
-        yield from items
+    commands = (
+        command
+        for entries in _command_fields(step)
+        for run in _command_runs(entries)
+        for command in _recognize_command_run(run)
+    )
+    for _, command in sorted(commands, key=lambda item: item[0]):
+        yield command
 
 
 def _shell_c_script(words: list[str]) -> str:
