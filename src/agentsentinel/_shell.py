@@ -10,7 +10,7 @@ from contextlib import suppress
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
 from dataclasses import field as _field
-from itertools import groupby, pairwise
+from itertools import accumulate, pairwise
 from urllib.parse import urlsplit
 
 from agentsentinel.trace import COMMAND_FIELDS, Step
@@ -145,6 +145,7 @@ _PIPES = frozenset({"|", "|&"})
 _WORD_STOP = _LIST_END | _PIPES | frozenset({"(", ")"})
 _DIRECTORY_COMMANDS = frozenset({"cd", "pushd", "popd"})
 _HYBRID_SCRIPT_HEADS = _READERS | _DIRECTORY_COMMANDS | {"command"}
+_SYSTEM_EXECUTABLE_DIRS = frozenset({"/bin", "/sbin", "/usr/bin", "/usr/sbin"})
 _COPY_PROGRAMS = frozenset({"cp", "mv", "install", "rsync"})
 _READ_NAMES = "cat|head|tail|type|base64|nl|od|xxd|strings|less|more|bat|tac"
 # Backticks are command substitution. A path prefix (`/bin/cat`) and a
@@ -1786,10 +1787,26 @@ def _hybrid_script_head(words: list[str]) -> str:
     return posixpath.basename(invoked[0]).lower()
 
 
-def _hybrid_words(value: str) -> list[str]:
+def _hybrid_words(value: str) -> tuple[list[str], list[str]]:
+    """Return restored words and the tokens that distinguish shell syntax."""
     protected, literals = _protect_shell_literals(_expand_ansi_c(value))
-    words = _move_leading_redirects(_lex_shell(protected) or [], literals)
-    return [_restore_shell_word(word, literals) for word in words]
+    tokens = _move_leading_redirects(_lex_shell(protected) or [], literals)
+    return [_restore_shell_word(word, literals) for word in tokens], tokens
+
+
+def _hybrid_tail_is_script(words: list[str], tokens: list[str]) -> bool:
+    if _hybrid_script_head(words) in _HYBRID_SCRIPT_HEADS:
+        return True
+    if not words or (
+        "/" in words[0] and posixpath.dirname(words[0]) not in _SYSTEM_EXECUTABLE_DIRS
+    ):
+        return False
+    # An explicit control operator after a command and its arguments marks a
+    # script. Newlines alone can be part of a literal argv entry.
+    for index, token in enumerate(tokens):
+        if token and all(char in ";&|\n" for char in token):
+            return index >= 2 and bool(token.strip("\n"))
+    return False
 
 
 def _quoted_hybrid_operand(value: str, words: list[str]) -> bool:
@@ -1798,11 +1815,27 @@ def _quoted_hybrid_operand(value: str, words: list[str]) -> bool:
     )
 
 
-def _shell_noop(value: str) -> bool:
-    """Recognize entries containing only blank lines and shell comments."""
-    return all(
-        not line.strip() or line.lstrip(" \t\r").startswith("#")
-        for line in value.split("\n")
+def _shell_noop_line(line: str) -> bool:
+    return not line.strip() or line.lstrip(" \t\r").startswith("#")
+
+
+def _without_leading_shell_noops(value: str) -> str:
+    """Skip blank and comment lines using LF as the shell line boundary."""
+    offset = 0
+    for line in value.split("\n"):
+        if not _shell_noop_line(line):
+            return value[offset:]
+        offset += len(line) + 1
+    return ""
+
+
+def _hash_argv_path(value: str) -> bool:
+    # An explicit list element can hold a literal path, even though the same
+    # spelling in packed shell text begins a comment. Keep shebangs as no-ops.
+    return (
+        "\n" not in value
+        and not value.startswith("#!")
+        and re.match(r"#[^ \t\r]*/", value) is not None
     )
 
 
@@ -1815,7 +1848,7 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     second = spaced.split(maxsplit=1)
     head = second[0] if second else ""
     operand_words = (
-        _hybrid_words(spaced)
+        _hybrid_words(spaced)[0]
         if len(second) == 2
         or "'" in spaced
         or '"' in spaced
@@ -1827,7 +1860,7 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     # An absolute executable in a system directory starts its own script.
     if len(second) == 2 and head.startswith("/") and (
         posixpath.basename(head) in _READERS
-        or posixpath.dirname(head) in {"/bin", "/sbin", "/usr/bin", "/usr/sbin"}
+        or posixpath.dirname(head) in _SYSTEM_EXECUTABLE_DIRS
     ):
         return None
     path_or_option = head.startswith("-") or "/" in head
@@ -1836,10 +1869,11 @@ def _hybrid_argv(items: list[str]) -> tuple[list[str], list[str]] | None:
     tail: list[str] = []
     for script_start in range(2, len(items)):
         item = items[script_start]
-        multiword = len(item.split(maxsplit=1)) == 2
+        text = _without_leading_shell_noops(item)
+        multiword = len(text.split(maxsplit=1)) == 2
         if multiword or "'" in item or '"' in item:
-            item_words = _hybrid_words(item)
-            if multiword and _hybrid_script_head(item_words) in _HYBRID_SCRIPT_HEADS:
+            item_words, item_tokens = _hybrid_words(text)
+            if multiword and _hybrid_tail_is_script(item_words, item_tokens):
                 break
             if _quoted_hybrid_operand(item, item_words):
                 item = item_words[0]
@@ -1966,69 +2000,105 @@ def _command_fields(step: Step) -> Iterator[list[tuple[int, str]]]:
             yield from ([(position, value)] for position, _, value in entries)
 
 
-def _command_runs(entries: list[tuple[int, str]]) -> Iterator[list[tuple[int, str]]]:
+def _command_runs(
+    entries: list[tuple[int, str]], commands_before: list[int]
+) -> Iterator[list[tuple[int, str]]]:
     """Allow a hybrid reader to reach its operand across a nested command."""
-    # The source position only skips ahead when another command intervenes.
-    runs = (
-        [entry for _, entry in run]
-        for _, run in groupby(enumerate(entries), key=lambda row: row[1][0] - row[0])
-    )
-    previous = next(runs)
-    for current in runs:
-        # Keep ordinary argv and shell text in their original runs. A lone
-        # multiword head can join a following run if it forms a hybrid reader.
-        head = [value for _, value in previous if not _shell_noop(value)]
-        operand = next((value for _, value in current if not _shell_noop(value)), None)
-        if len(head) == 1 and operand is not None and _hybrid_argv([head[0], operand]):
-            previous.extend(current)
-        else:
-            yield previous
-            previous = current
-    yield previous
+    previous: list[tuple[int, str]] = []
+    start = 0
+    for end, (last_position, _) in enumerate(entries, 1):
+        # An intervening command can split the run. An intervening field
+        # containing only shell no-ops cannot split the parent's argv.
+        if end < len(entries) and (
+            commands_before[entries[end][0]] == commands_before[last_position + 1]
+        ):
+            continue
+        current = entries[start:end]
+        start = end
+        operand = next(
+            (
+                value
+                for pos, value in current
+                if commands_before[pos + 1] > commands_before[pos]
+            ),
+            None,
+        )
+        if operand is None:
+            continue
+        if previous:
+            # A lone multiword head can reach across a nested command if the
+            # next entry supplies a hybrid reader operand.
+            head = [
+                value
+                for pos, value in previous
+                if commands_before[pos + 1] > commands_before[pos]
+            ]
+            if len(head) != 1 or not _hybrid_argv(
+                [_without_leading_shell_noops(head[0]), operand]
+            ):
+                yield previous
+                previous = []
+        previous.extend(current)
+    if previous:
+        yield previous
 
 
 def _recognize_command_run(
     entries: list[tuple[int, str]],
 ) -> Iterator[tuple[int, str | list[str]]]:
-    start = next(
-        (index for index, (_, value) in enumerate(entries) if not _shell_noop(value)),
-        len(entries),
-    )
-    lines = entries[start:]
-    if len(lines) >= 2 and _single_shell_word(lines[0][1]):
-        # The executable begins argv. Keep literal arguments after it intact.
-        yield lines[0][0], [value for _, value in lines]
-        return
-    if len(lines) == 1 and "\n" in lines[0][1]:
-        position, value = lines[0]
-        lines = [(position, line) for line in value.splitlines()]
-        start = next(
-            (index for index, (_, line) in enumerate(lines) if not _shell_noop(line)),
-            len(lines),
-        )
-        lines = lines[start:]
-    # Comments are absent from the hybrid shape. Blank entries inside it can
-    # still be literal arguments, just like blanks in the ordinary argv form.
-    lines = [
-        (position, line)
-        for position, line in lines
-        if not line.strip() or not _shell_noop(line)
-    ]
-    if len(lines) >= 2 and (hybrid := _hybrid_argv([line for _, line in lines])):
-        argv, scripts = hybrid
-        yield lines[0][0], argv
-        yield from lines[len(lines) - len(scripts) :]
+    for start, (position, value) in enumerate(entries):
+        if first := _without_leading_shell_noops(value):
+            break
     else:
+        return
+    rest = entries[start + 1 :]
+    packed = first.split("\n")
+    executable = packed[0].removesuffix("\r") if len(packed) > 1 else first
+    if rest and _single_shell_word(executable) and all(
+        _shell_noop_line(line) for line in packed[1:]
+    ):
+        yield position, [executable, *(value for _, value in rest)]
+        return
+
+    # Try the hybrid shape on physical shell lines in the first entry. Keep
+    # the original strings for ordinary shell parsing if the shape fails.
+    lines = [(position, line.removesuffix("\r")) for line in packed[:-1]]
+    lines.extend([(position, packed[-1]), *rest])
+    operands = [
+        (index, line)
+        for index, (_, line) in enumerate(lines)
+        if not line.strip()
+        or _without_leading_shell_noops(line)
+        or (index >= len(packed) and _hash_argv_path(line))
+    ]
+    hybrid = _hybrid_argv([line for _, line in operands]) if len(operands) >= 2 else None
+    if hybrid is None:
         # Parse each original string intact when the hybrid shape does not match.
         yield from entries
+        return
+    argv, scripts = hybrid
+    yield position, argv
+    if scripts:
+        boundary = operands[-len(scripts)][0]
+        if boundary < len(packed):
+            # Preserve shell context across the remainder of the packed entry.
+            yield position, "\n".join(packed[boundary:])
+            boundary = len(packed)
+        yield from lines[boundary:]
 
 
 def _command_inputs(step: Step) -> Iterator[str | list[str]]:
     """Yield each command as shell text or argv."""
+    fields = list(_command_fields(step))
+    active = [False] * sum(map(len, fields))
+    for entries in fields:
+        for position, value in entries:
+            active[position] = bool(_without_leading_shell_noops(value))
+    commands_before = list(accumulate(active, initial=0))
     commands = (
         command
-        for entries in _command_fields(step)
-        for run in _command_runs(entries)
+        for entries in fields
+        for run in _command_runs(entries, commands_before)
         for command in _recognize_command_run(run)
     )
     for _, command in sorted(commands, key=lambda item: item[0]):
