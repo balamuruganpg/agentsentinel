@@ -404,6 +404,13 @@ def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
         words = shlex.split(body, posix=True)
     except ValueError:
         return None
+    result = _static_printf_words(words, allow_command=allow_command)
+    if result is None and allow_command:
+        return _static_printf_after_exports(body)
+    return result
+
+
+def _static_printf_words(words: list[str], *, allow_command: bool) -> str | None:
     if allow_command:
         while words and _ASSIGN_PREFIX.match(words[0]):
             words = words[1:]
@@ -427,6 +434,44 @@ def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
     return _apply_printf(
         _decode_printf_escapes(words[1]), words[2:], allow_plain_b=allow_command
     )
+
+
+def _static_printf_after_exports(body: str) -> str | None:
+    """Resolve a wrapped static printf after valid, semicolon-separated exports."""
+    tokens, literals = _execution_tokens(body, group_braces=True)
+    braces = {
+        literal: token
+        for token, literal in literals.items()
+        if literal in {"{", "}"}
+    }
+    items, _index = _parse_list(
+        _separate_control_tokens(tokens), 0, braces, literals
+    )
+    if len(items) < 2:
+        return None
+
+    commands: list[list[str]] = []
+    for _separator, pipeline in items:
+        if pipeline.negated or len(pipeline.pieces) != 1:
+            return None
+        piece = pipeline.pieces[0]
+        if piece.kind != "cmd":
+            return None
+        commands.append(
+            [_restore_shell_word(word, literals) for word in piece.words]
+        )
+
+    for command in commands[:-1]:
+        if not command or command[0] != "export":
+            return None
+        assignments = command[1:]
+        if assignments[:1] == ["--"]:
+            assignments = assignments[1:]
+        if not assignments or any(
+            _ASSIGN_WORD.fullmatch(word) is None for word in assignments
+        ):
+            return None
+    return _static_printf_words(commands[-1], allow_command=True)
 
 
 _CASE_IN_TEXT = r"(?P<gap>[ \t\r\n]+(?:#[^\n]*\n[ \t\r\n]*)*)in(?=$|[ \t\r\n();&|<>])"
@@ -762,6 +807,9 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
             "builtin",
             "'builtin",
             '"builtin',
+            "export",
+            "'export",
+            '"export',
         )
         if allow_absolute
         else ("printf",)
@@ -1910,6 +1958,13 @@ def _command_inputs(step: Step) -> Iterator[str | list[str]]:
                 yield items
                 continue
             if hybrid := _hybrid_argv(items):
+                argv, scripts = hybrid
+                yield argv
+                yield from scripts
+                continue
+        if len(items) == 1 and entries[0][1] == "script" and "\n" in items[0]:
+            lines = items[0].splitlines()
+            if len(lines) >= 2 and (hybrid := _hybrid_argv(lines)):
                 argv, scripts = hybrid
                 yield argv
                 yield from scripts
