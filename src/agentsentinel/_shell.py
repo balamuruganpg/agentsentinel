@@ -135,6 +135,19 @@ _READERS = frozenset(
         "xxd",
     }
 )
+_READ_NAMES = "cat|head|tail|type|base64|nl|od|xxd|strings|less|more|bat|tac"
+_SUBSTITUTED_READ = re.compile(
+    rf"(?:\$\(|<\(|`)\s*(?:(?:sudo|command|busybox)\s+)*(?:[\w./\\-]+/)?"
+    rf"(?:{_READ_NAMES})\s+([^)`\n]*)",
+    re.IGNORECASE,
+)
+
+_DOLLAR_ANGLE_READ = re.compile(r"\$\(\s*<\s*([^)\n]+?)\s*\)")
+_SUBSTITUTED_TRANSFORM = re.compile(
+    r"(?:\$\(|<\(|`)\s*(?:(?:sudo|command|busybox)\s+)*(?:[\w./\\-]+/)?"
+    r"(?:gzip|bzip2|xz|zstd|zip|tar|openssl|cpio|split)\b([^)`\n]*)",
+    re.IGNORECASE,
+)
 _HEAD_VALUES = {"-n", "-c", "--lines", "--bytes"}
 _ENV_WRAPPERS = frozenset(
     {"busybox", "nice", "nohup", "time", "ionice", "setsid", "builtin"}
@@ -1654,6 +1667,110 @@ def _unwrap_command(command: list[str]) -> tuple[list[str], str]:
 
 def _quoted_operand(token: str) -> str:
     return token.strip().strip("\"'").strip()
+
+
+def _bash_unescape(token: str) -> str:
+    """Drop a backslash that only quoted the next character. shlex already did."""
+    return re.sub(r"\\(.)", r"\1", token)
+
+
+def _path_token(piece: str) -> str:
+    operand = _bash_unescape(_quoted_operand(piece))
+    if not operand or operand.startswith("-") or operand.isdigit():
+        return ""
+    return operand
+
+
+def _split_shell_commands(value: str) -> Iterator[list[str]]:
+    tokens, literals = _execution_tokens(_prepare_shell(value))
+    command: list[str] = []
+    for token in tokens:
+        if token and all(char in _SEPARATORS for char in token):
+            if command:
+                yield command
+            command = []
+        else:
+            command.append(_restore_shell_word(token, literals))
+    if command:
+        yield command
+
+
+def _substitution_command_reads(value: str) -> Iterator[str]:
+    """Reads hidden in ``<(...)`` and ``$(python -c '...')``, including quoted ones."""
+    index = 0
+    length = len(value)
+    single = False
+    double = False
+    while index < length:
+        char = value[index]
+        if single:
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if char == "\\" and not double:
+            index += 2
+            continue
+        if char == "'" and not double:
+            single = True
+            index += 1
+            continue
+        if char == '"':
+            double = not double
+            index += 1
+            continue
+        opener = ""
+        if value.startswith("<(", index):
+            opener = "<("
+        elif value.startswith("$(", index):
+            opener = "$("
+        if not opener:
+            index += 1
+            continue
+        end = _balanced_paren(value, index + len(opener) - 1)
+        if end is None:
+            index += 1
+            continue
+        body = value[index + len(opener) : end - 1]
+        index = end
+        stripped = body.strip()
+        python = re.match(
+            r"(?:python(?:3(?:\.\d+)?)?|pypy(?:3(?:\.\d+)?)?|py)\s+-c\s+(.*)$",
+            stripped,
+            re.DOTALL,
+        )
+        if python:
+            try:
+                code = shlex.split(python.group(1), posix=True)
+            except ValueError:
+                code = []
+            if code:
+                yield from _python_read_paths(code[0])
+            continue
+        for command in _split_shell_commands(body):
+            yield from _reader_operands(command)
+
+
+# TrustLens server/app/engines.py imports this entry point to the helper cluster.
+# Keep its signature stable.
+def _substituted_reads(value: str) -> Iterator[str]:
+    for match in _DOLLAR_ANGLE_READ.finditer(value):
+        operand = _path_token(match.group(1))
+        if operand:
+            yield operand
+    for match in _SUBSTITUTED_READ.finditer(value):
+        for piece in match.group(1).split():
+            operand = _path_token(piece)
+            if not operand:
+                continue
+            yield operand
+            break
+    for match in _SUBSTITUTED_TRANSFORM.finditer(value):
+        for piece in match.group(1).split():
+            operand = _path_token(piece)
+            if operand and ("/" in operand or operand.startswith(".")):
+                yield operand
+    yield from _substitution_command_reads(value)
 
 
 def _copy_value_options(program: str) -> set[str]:
