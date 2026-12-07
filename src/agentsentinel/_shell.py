@@ -171,7 +171,8 @@ _COMPRESS_SUFFIX = {"gzip": ".gz", "bzip2": ".bz2", "xz": ".xz", "zstd": ".zst"}
 # one of these; shlex drops that backslash, which is what bash does.
 _WINDOWS_PATH = re.compile(r"[A-Za-z]:\\(?:[^\\/\s\"']+\\)*[^\\/\s\"']*")
 _SHELL_NAME = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
-_CONDITIONAL_PARAMETER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):([-+])")
+_VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_CONDITIONAL_PARAMETER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:?)([-+])")
 _SHELL_WORD_BREAKS = frozenset(_SEPARATORS + " \t\r<>")
 _HEREDOC_REDIRECT = re.compile(
     r"""<<(?P<tabs>-?)[ \t]*(?P<word>(?:'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*"|"""
@@ -186,6 +187,9 @@ _PYTHON_HEREDOC = re.compile(
 _NESTED_SHELL_DEPTH = 8
 _QUOTE_REPAIR_LIMIT = 8
 
+# A missing key has an unknown inherited value. None records an explicit unset.
+_Assignments = dict[str, str | None]
+
 
 @dataclass
 class ShellScope:
@@ -197,7 +201,7 @@ class ShellScope:
     can see it. The scope does not cross ``scan`` calls.
     """
 
-    assignments: dict[str, str] = _field(default_factory=dict)
+    assignments: _Assignments = _field(default_factory=dict)
     cwd: str = ""
     anchor: str = ""
     files: dict[str, str] = _field(default_factory=dict)
@@ -322,10 +326,14 @@ class _HybridRedirectTarget(str):
     """A redirect target with shell expansions in an otherwise literal argv."""
 
     shell_text: str
+    unquoted_expansion: bool
 
-    def __new__(cls, value: str, shell_text: str) -> "_HybridRedirectTarget":
+    def __new__(
+        cls, value: str, shell_text: str, *, unquoted_expansion: bool
+    ) -> "_HybridRedirectTarget":
         target = super().__new__(cls, value)
         target.shell_text = shell_text
+        target.unquoted_expansion = unquoted_expansion
         return target
 
 
@@ -990,13 +998,14 @@ def _textual_expansions(value: str) -> str:
     )
 
 
-def _expand_names(value: str, known: dict[str, str]) -> str:
+def _expand_names(value: str, known: _Assignments) -> str:
     if "$" not in value or not known:
         return value
 
     def replace(match: re.Match[str]) -> str:
         name = match.group(1) or match.group(2)
-        return known.get(name, match.group(0))
+        binding = known.get(name, match.group(0))
+        return binding if binding is not None else ""
 
     return _SHELL_NAME.sub(replace, value)
 
@@ -1044,6 +1053,7 @@ def _protect_shell_literals(
     group_braces: bool = False,
     capture_substitutions: bool = False,
     parameter_quote: str | None = None,
+    comment_starts: list[int] | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Keep quoted literals and attached descriptors intact through shlex."""
     marker = "\0literal"
@@ -1067,6 +1077,8 @@ def _protect_shell_literals(
     while index < len(text):
         char = text[index]
         if char == "#" and not quote and word_start and parameter_quote is None:
+            if comment_starts is not None:
+                comment_starts.append(index)
             end = text.find("\n", index)
             if end == -1:
                 end = len(text)
@@ -1190,7 +1202,7 @@ def _word_expansions(
 
 
 def _word_substitutions(
-    words: list[str], literals: dict[str, str], known: dict[str, str] | None = None
+    words: list[str], literals: dict[str, str], known: _Assignments | None = None
 ) -> Iterator[_ShellSubstitution]:
     scopes = [_word_expansions(words, literals)]
     while scopes:
@@ -1204,14 +1216,13 @@ def _word_substitutions(
             continue
         conditional = _CONDITIONAL_PARAMETER.match(expansion.source)
         assert conditional is not None
-        name, operator = conditional.groups()
+        name, colon, operator = conditional.groups()
         # Missing bindings may come from the caller's environment.
-        if (
-            known is not None
-            and name in known
-            and bool(known[name]) != (operator == "+")
-        ):
-            continue
+        if known is not None and name in known:
+            binding = known[name]
+            present = bool(binding) if colon else binding is not None
+            if present != (operator == "+"):
+                continue
         word, nested = _protect_shell_literals(
             expansion.source[conditional.end():-1],
             capture_substitutions=True,
@@ -1380,7 +1391,7 @@ def _command_succeeds(words: list[str]) -> bool:
 
 
 def _absorb_words(
-    words: list[str], known: dict[str, str], literals: dict[str, str]
+    words: list[str], known: _Assignments, literals: dict[str, str]
 ) -> None:
     """Persist shell assignments into ``known``."""
     index = 0
@@ -1408,6 +1419,20 @@ def _absorb_words(
         program = words[start] if start < len(words) else ""
     if program == "local":
         return
+    if words[start : start + 1] == ["unset"]:
+        names = [
+            _restore_shell_word(words[i], literals) for i in arguments[cursor + 1 :]
+        ]
+        if names[:1] == ["-v"]:
+            names = names[1:]
+        if names[:1] == ["--"]:
+            names = names[1:]
+        elif names and names[0].startswith("-"):
+            return
+        for name in names:
+            if _VARIABLE_NAME.fullmatch(name):
+                known[name] = None
+        return
     if program in {"export", "declare", "typeset", "readonly"}:
         words = [words[i] for i in arguments[cursor + 1 :]]
         while index < len(words) and words[index].startswith("-"):
@@ -1427,7 +1452,7 @@ def _absorb_words(
     for word in words[index:]:
         match = _ASSIGN_WORD.fullmatch(word)
         if match is None:
-            if program == "export" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word):
+            if program == "export" and _VARIABLE_NAME.fullmatch(word):
                 continue
             break
         name, operator, value = match.groups()
@@ -1435,11 +1460,11 @@ def _absorb_words(
         if "$" not in raw and "`" not in raw and not any(
             _word_substitutions([raw], literals)
         ):
-            prefix = known.get(name, "") if operator == "+=" else ""
+            prefix = (known.get(name) or "") if operator == "+=" else ""
             known[name] = prefix + _restore_shell_word(raw, literals)
 
 
-def _replace_names(value: str, assignments: dict[str, str]) -> str:
+def _replace_names(value: str, assignments: _Assignments) -> str:
     if not assignments:
         return value
     parts: list[str] = []
@@ -1474,7 +1499,7 @@ def _replace_names(value: str, assignments: dict[str, str]) -> str:
             if match is not None:
                 name = match.group(1) or match.group(2)
                 if name in assignments:
-                    parts.append(assignments[name])
+                    parts.append(assignments[name] or "")
                     index = match.end()
                     continue
         parts.append(char)
@@ -1946,7 +1971,7 @@ class _Dirs:
     old: str
     stack: list[str]
     pipes: list[tuple[str, str]] = _field(default_factory=list)
-    assignments: dict[str, str] = _field(default_factory=dict)
+    assignments: _Assignments = _field(default_factory=dict)
 
 
 def _resolve_path(value: str, cwd: str) -> str:
@@ -2005,7 +2030,7 @@ def _copy_dirs(dirs: _Dirs) -> _Dirs:
     )
 
 
-def _known_assignments() -> dict[str, str]:
+def _known_assignments() -> _Assignments:
     scope = _SCOPE.get()
     return dict(scope.assignments) if scope is not None else {}
 
@@ -2091,12 +2116,14 @@ def _hybrid_redirect_target(token: str, literals: dict[str, str]) -> str:
     target = _restore_shell_word(token, literals)
     parts: list[str] = []
     cursor = 0
+    unquoted_expansion = False
     for offset, marker, expansion in _word_expansions([token], literals):
         if cursor < offset:
             literal = _restore_shell_word(token[cursor:offset], literals)
             parts.append(shlex.quote(literal))
         if expansion.source.startswith(("<(", ">(")) or not expansion.quote:
             parts.append(expansion.source)
+            unquoted_expansion |= not expansion.quote
         else:
             parts.append(f'"{expansion.source}"')
         cursor = offset + len(marker)
@@ -2104,13 +2131,15 @@ def _hybrid_redirect_target(token: str, literals: dict[str, str]) -> str:
         return target
     if cursor < len(token):
         parts.append(shlex.quote(_restore_shell_word(token[cursor:], literals)))
-    return _HybridRedirectTarget(target, "".join(parts))
+    return _HybridRedirectTarget(
+        target, "".join(parts), unquoted_expansion=unquoted_expansion
+    )
 
 
 def _hybrid_command_words(
-    tokens: list[str], literals: dict[str, str], *, allow_unquoted_target: bool = True
-) -> tuple[list[str], list[str]] | None:
-    """Split a simple shell fragment into source words and redirect pairs."""
+    tokens: list[str], literals: dict[str, str]
+) -> tuple[list[str], list[str], str] | None:
+    """Split a simple shell fragment, retaining any operator awaiting a target."""
     words: list[str] = []
     redirects: list[str] = []
     source = iter(tokens)
@@ -2118,19 +2147,14 @@ def _hybrid_command_words(
         if _is_redirect(token, literals):
             operator = _restore_shell_word(token, literals)
             target = next(source, None)
+            if operator not in _HYBRID_REDIRECTS:
+                return None
+            if target is None:
+                return words, redirects, operator
             if (
-                operator not in _HYBRID_REDIRECTS
-                or target is None
-                or (not target and operator != "<<<")
+                (not target and operator != "<<<")
                 or _is_redirect(target, literals)
                 or any(char in target for char in _SHELL_PUNCTUATION + "`")
-                or (
-                    not allow_unquoted_target
-                    and any(
-                        not expansion.quote
-                        for _, _, expansion in _word_expansions([target], literals)
-                    )
-                )
             ):
                 return None
             _append_redirect(
@@ -2143,7 +2167,20 @@ def _hybrid_command_words(
             ):
                 return None
             words.append(token)
-    return words, redirects
+    return words, redirects, ""
+
+
+def _split_redirect_target(target: str) -> str:
+    if any(marker in target for marker in _SUBSTITUTION_OPENERS):
+        protected, literals = _protect_shell_literals(
+            _expand_ansi_c(target), capture_substitutions=True
+        )
+        tokens = _lex_shell(protected) or []
+        if len(tokens) == 1:
+            parsed = _hybrid_redirect_target(tokens[0], literals)
+            if isinstance(parsed, _HybridRedirectTarget):
+                return parsed
+    return target
 
 
 def _argv_redirect(
@@ -2154,48 +2191,42 @@ def _argv_redirect(
     *,
     allow_missing_target: bool = False,
 ) -> int:
-    """Consume one redirect and keep any following words as reader operands."""
+    """Consume redirects in an entry and retain any reader operands beside them."""
     item = items[index]
-    if not item.lstrip(" \t").lstrip("0123456789").startswith(("<", ">", "&>")):
+    if "<" not in item and ">" not in item:
         return index
     protected, literals = _protect_shell_literals(
         _expand_ansi_c(item), capture_substitutions=True
     )
     tokens = _lex_shell(protected) or []
-    if not tokens or not _is_redirect(tokens[0], literals):
+    if not any(_is_redirect(token, literals) for token in tokens):
+        return index
+    fragment = _hybrid_command_words(tokens, literals)
+    if fragment is None:
+        return index
+    words, pairs, operator = fragment
+    restored = [_restore_hybrid_word(token, literals) for token in words]
+    if restored and (
+        operands is None
+        or (
+            not _is_redirect(tokens[0], literals)
+            and _hybrid_script_head(restored) in _HYBRID_SCRIPT_HEADS
+        )
+    ):
         return index
     end = index + 1
-    if len(tokens) >= 2:
-        fragment = _hybrid_command_words(tokens, literals)
-        if fragment is None:
-            return index
-        words, pairs = fragment
-        if words and operands is None:
-            return index
-        redirects.extend(pairs)
-        if operands is not None:
-            operands.extend(_restore_hybrid_word(token, literals) for token in words)
-    else:
-        operator = _restore_shell_word(tokens[0], literals)
-        if operator not in _HYBRID_REDIRECTS:
-            return index
+    if operator:
         if end == len(items):
             if not allow_missing_target:
                 return index
             target = ""
         else:
-            target = items[end]
-            if any(marker in target for marker in _SUBSTITUTION_OPENERS):
-                protected, literals = _protect_shell_literals(
-                    _expand_ansi_c(target), capture_substitutions=True
-                )
-                tokens = _lex_shell(protected) or []
-                if len(tokens) == 1:
-                    parsed = _hybrid_redirect_target(tokens[0], literals)
-                    if isinstance(parsed, _HybridRedirectTarget):
-                        target = parsed
+            target = _split_redirect_target(items[end])
             end += 1
-        _append_redirect(redirects, operator, target)
+        _append_redirect(pairs, operator, target)
+    redirects.extend(pairs)
+    if operands is not None:
+        operands.extend(restored)
     return end
 
 
@@ -2219,7 +2250,7 @@ def _restore_hybrid_word(token: str, literals: dict[str, str]) -> str:
     return _restore_shell_word(token, literals)
 
 
-def _hybrid_head(value: str, redirects: list[str]) -> tuple[list[str], bool]:
+def _hybrid_head(value: str, redirects: list[str]) -> tuple[list[str], bool, str]:
     head_text = _expand_ansi_c(value)
     protected, literals = _protect_shell_literals(head_text)
     head_tokens = _lex_shell(protected) or []
@@ -2241,17 +2272,16 @@ def _hybrid_head(value: str, redirects: list[str]) -> tuple[list[str], bool]:
             expanded, capture_substitutions=True
         )
         head_tokens = _lex_shell(protected) or []
-    # An unresolved, unquoted redirect expansion in the command head leaves
-    # the boundary between this shell fragment and later entries ambiguous.
-    fragment = _hybrid_command_words(head_tokens, literals, allow_unquoted_target=False)
+    fragment = _hybrid_command_words(head_tokens, literals)
     if fragment is None:
-        return [], False
-    words, pairs = fragment
+        return [], False, ""
+    words, pairs, operator = fragment
     redirects.extend(pairs)
     command_words = _move_leading_redirects(words, literals)
     return (
         [_restore_hybrid_word(word, literals) for word in command_words],
         len(command_words) != len(words),
+        operator,
     )
 
 
@@ -2266,51 +2296,72 @@ def _hybrid_argv(
     if head_index == len(items):
         return None
     head_text = items[head_index]
-    words, has_assignment = _hybrid_head(head_text, redirects)
+    prefix_redirects = len(redirects)
+    words, has_assignment, operator = _hybrid_head(head_text, redirects)
     if not words:
         return None
     invoked = unwrap_command(words)
     reader = bool(invoked) and posixpath.basename(invoked[0]).lower() in _HYBRID_READERS
     wrapped_reader = reader and len(invoked) < len(words)
-    if not reader and (redirects or has_assignment):
-        return None
-
+    unquoted_head_target = any(
+        isinstance(target, _HybridRedirectTarget) and target.unquoted_expansion
+        for target in redirects[prefix_redirects:]
+    )
     operands: list[str] = []
     first_tokenized = False
+    tokenized_operands = False
     script_start = head_index + 1
+    if operator:
+        if script_start < len(items):
+            target = _split_redirect_target(items[script_start])
+            _append_redirect(redirects, operator, target)
+            script_start += 1
+        elif allow_missing_target:
+            _append_redirect(redirects, operator, "")
+        else:
+            return None
     while script_start < len(items):
-        if reader:
-            no_operands = not operands
-            end = _argv_redirect(
-                items, script_start, redirects, operands,
-                allow_missing_target=allow_missing_target,
-            )
-            if end != script_start:
-                if no_operands and operands:
-                    first_tokenized = True
-                script_start = end
-                continue
+        operand_count = len(operands)
+        end = _argv_redirect(
+            items, script_start, redirects, operands if reader else None,
+            allow_missing_target=allow_missing_target,
+        )
+        if end != script_start:
+            if len(operands) > operand_count:
+                first_tokenized |= not operand_count
+                tokenized_operands = True
+            script_start = end
+            continue
         item = items[script_start]
         text = _without_leading_shell_noops(item)
         if len(text.split(maxsplit=1)) == 2 or any(
             marker in text for marker in ("'", '"', "&&", "||")
-        ):
+        ) or (unquoted_head_target and not _single_shell_word(text)):
             item_words, item_tokens = _hybrid_words(text)
             if operands and _hybrid_tail_is_script(item_words, item_tokens):
+                break
+            # An unquoted dynamic target permits separate path arguments, but an
+            # entry containing shell separators can still be an independent script.
+            if unquoted_head_target and any(
+                token in _WORD_STOP for token in item_tokens
+            ):
                 break
             if operands and _quoted_hybrid_operand(item, item_words):
                 item = item_words[0]
         operands.append(item)
         script_start += 1
+    if not reader:
+        if any(isinstance(word, _HybridRedirectTarget) for word in redirects):
+            return [*words, *operands, *redirects], items[script_start:]
+        if redirects or has_assignment:
+            return None
     if not operands:
         if redirects and reader:
             return [*words, *redirects], items[script_start:]
         return None
     if first_tokenized:
         # These operands already came from shell tokens in a redirect entry.
-        prefix = words[: len(words) - len(invoked) + 1]
-        head_operands = [" ".join(invoked[1:])] if len(invoked) > 1 else []
-        return [*prefix, *head_operands, *operands, *redirects], items[script_start:]
+        return [*words, *operands, *redirects], items[script_start:]
 
     spaced, *tail = operands
     second = spaced.split(maxsplit=1)
@@ -2359,7 +2410,9 @@ def _hybrid_argv(
     if wrapped_reader or redirects or has_assignment:
         prefix = words[: len(words) - len(invoked) + 1]
         # A redirected executable may receive every operand from the list.
-        head_operands = [" ".join(invoked[1:])] if len(invoked) > 1 else []
+        head_operands = invoked[1:]
+        if head_operands and not tokenized_operands:
+            head_operands = [" ".join(head_operands)]
     else:
         if len(words) < 2 or (not reader and not path_or_option):
             return None
@@ -2574,30 +2627,79 @@ def _ends_with_guard(value: str) -> bool:
     return False
 
 
+def _append_shell_fragment(value: str, fragment: str) -> str:
+    """Append shell syntax before trailing comments."""
+    if "#" in value:
+        comments: list[int] = []
+        _protect_shell_literals(
+            value, capture_substitutions=True, comment_starts=comments
+        )
+        end = len(value)
+        for start in reversed(comments):
+            if _without_leading_shell_noops(value[start:end]):
+                break
+            end = start
+        value = value[:end]
+    return value.rstrip() + " " + fragment
+
+
 def _guarded_shell_entries(
     entries: list[tuple[int, str]],
 ) -> Iterator[tuple[int, str]]:
     """Keep a guarded shell launcher and its split script operand in one entry."""
+    joined: list[tuple[int, str]] = []
+    active: int | None = None
+    for position, value in entries:
+        operator = value.strip()
+        if operator in {"&&", "||"} and active is not None:
+            start, previous = joined[active]
+            joined[active] = (start, _append_shell_fragment(previous, operator))
+            continue
+        if _without_leading_shell_noops(value):
+            active = len(joined)
+        joined.append((position, value))
+
     guard = False
-    cursor = iter(enumerate(entries))
+    cursor = iter(enumerate(joined))
     for index, (position, value) in cursor:
-        if guard and _without_leading_shell_noops(value):
-            redirects: list[str] = []
-            head, assigned = _hybrid_head(value, redirects)
-            if head and not redirects and not assigned:
-                tail = [item for _, item in entries[index + 1:]]
-                words = [*head, *tail]
-                invoked = unwrap_command(words)
-                script = _shell_c_operand(invoked)
-                if script is not None and invoked == words[-len(invoked):]:
-                    end = script + len(words) - len(invoked) + 1
-                    if end > len(head):
-                        value = _argv_shell_text(words[:end])
-                        for _ in range(end - len(head)):
-                            next(cursor)
+        if index + 1 < len(joined) and (guard or "&&" in value or "||" in value):
+            tail = [item for _, item in joined[index + 1:]]
+            count = _guarded_shell_tail(value, tail, guard)
+            if count:
+                value = _append_shell_fragment(value, shlex.join(tail[:count]))
+                for _ in range(count):
+                    next(cursor)
         yield position, value
         if _without_leading_shell_noops(value):
             guard = _ends_with_guard(value)
+
+
+def _guarded_shell_tail(value: str, tail: list[str], guard: bool) -> int:
+    """Count list entries needed to finish the guarded invocation through -c."""
+    tokens, literals = _execution_tokens(value, capture_substitutions=True)
+    tokens = _separate_control_tokens(tokens)
+    split = max(
+        (index for index, token in enumerate(tokens) if token in _WORD_STOP), default=-1
+    )
+    if split < 0:
+        if not guard:
+            return 0
+    elif tokens[split] not in {"&&", "||"}:
+        return 0
+    tokens = tokens[split + 1 :]
+    if not tokens or _is_redirect(tokens[-1], literals):
+        return 0
+    words = [tokens[index] for index in _argument_indexes(tokens, literals)]
+    head = [
+        _restore_hybrid_word(word, literals)
+        for word in _move_leading_redirects(words, literals)
+    ]
+    combined = [*head, *tail]
+    invoked = unwrap_command(combined)
+    script = _shell_c_operand(invoked)
+    if script is None or invoked != combined[-len(invoked):]:
+        return 0
+    return max(0, script + len(tail) - len(invoked) + 1)
 
 
 def _recognize_command_run(
@@ -2925,7 +3027,7 @@ def _literal_group_noops(
     stages: list[_Piece],
     commands: list[tuple[list[str], str]],
     literals: dict[str, str],
-    known: dict[str, str],
+    known: _Assignments,
 ) -> bool:
     if commands and len(commands) == len(stages) and all(
         piece.kind == "cmd" for piece in stages
@@ -2946,7 +3048,7 @@ def _literal_group_noops(
 
 
 def _literal_noop(
-    body: list[str], tokens: list[str], literals: dict[str, str], known: dict[str, str]
+    body: list[str], tokens: list[str], literals: dict[str, str], known: _Assignments
 ) -> bool:
     if body[:1] in (["command"], ["builtin"]):
         body = unwrap_command(body)
