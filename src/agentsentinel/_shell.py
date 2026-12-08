@@ -5,6 +5,7 @@ import base64
 import posixpath
 import re
 import shlex
+from bisect import bisect_left
 from collections.abc import Iterator
 from contextlib import suppress
 from contextvars import ContextVar, Token
@@ -453,16 +454,33 @@ def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
         if any(_word_substitutions(tokens, literals)):
             return None
         if any(
-            _is_redirect(token, literals)
-            or (token and all(char in _SHELL_PUNCTUATION for char in token))
+            token
+            and all(char in _SHELL_PUNCTUATION for char in token)
+            and not _is_redirect(token, literals)
             for token in tokens
         ):
             # Folding a printf must not erase commands in the same substitution.
             return _static_printf_after_exports(body) if allow_command else None
-    try:
-        words = shlex.split(body, posix=True)
-    except ValueError:
-        return None
+        words = []
+        source = iter(tokens)
+        for token in source:
+            word = _restore_shell_word(token, literals)
+            if not _is_redirect(token, literals):
+                words.append(word)
+                continue
+            # Only discard redirects with no read or write evidence to preserve.
+            if (
+                not isinstance(word, _DescriptorRedirect)
+                or word.descriptor == "1"
+                or word not in _WRITE_REDIRECTS
+                or next(source, None) != "/dev/null"
+            ):
+                return None
+    else:
+        try:
+            words = shlex.split(body, posix=True)
+        except ValueError:
+            return None
     result = _static_printf_words(words, allow_command=allow_command)
     if result is None and allow_command:
         return _static_printf_after_exports(body)
@@ -931,8 +949,10 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
 
 
 def _quote_expansion(value: str, double_quoted: bool) -> str:
+    if double_quoted:
+        return re.sub(r'([\\$"`])', r'\\\1', value)
     # A digit produced by expansion is a word even when it precedes a redirect.
-    if not double_quoted and value.isascii() and value.isdecimal():
+    if value.isascii() and value.isdecimal():
         return f"'{value}'"
     return shlex.quote(value)
 
@@ -1054,13 +1074,17 @@ def _protect_shell_literals(
     capture_substitutions: bool = False,
     parameter_quote: str | None = None,
     comment_starts: list[int] | None = None,
+    syntax_offsets: list[int] | None = None,
 ) -> tuple[str, dict[str, str]]:
-    """Keep quoted literals and attached descriptors intact through shlex."""
+    """Keep quoted literals and attached descriptors intact through shlex.
+
+    Optionally record shell list operators and group opens in the original text.
+    """
     marker = "\0literal"
     while marker in text:
         marker += "_"
     protected = {
-        char: f"{marker}{index}\0" for index, char in enumerate("$=;&|()<>\n#")
+        char: f"{marker}{index}\0" for index, char in enumerate("$=;&|()<>\n#`")
     }
     if group_braces:
         protected.update({char: f"{marker}quoted{char}\0" for char in "*?[]{}~`"})
@@ -1129,6 +1153,11 @@ def _protect_shell_literals(
                 index = substitution_end
                 word_start = False
                 continue
+            if syntax_offsets is not None and (
+                text.startswith("$(", index)
+                or (not quote and text.startswith(("<(", ">("), index))
+            ):
+                syntax_offsets.append(index + 1)
         if quote:
             if char == quote:
                 quote = ""
@@ -1172,6 +1201,12 @@ def _protect_shell_literals(
                 parts.append(f" {placeholder} ")
                 index = redirect.end()
                 continue
+        if not quote and syntax_offsets is not None and (
+            (char == "(" and word_start)
+            or char == ";"
+            or text.startswith(("&&", "||"), index)
+        ):
+            syntax_offsets.append(index)
         parts.append(char)
         word_start = not quote and char in _SHELL_WORD_BREAKS
         index += 1
@@ -2196,13 +2231,15 @@ def _take_continued_entry(items: list[str], index: int) -> tuple[str, int]:
     """Keep physical continuation lines together for the quote-aware lexer."""
     lines = [items[index]]
     index += 1
-    while index < len(items):
-        line = lines[-1].rsplit("\n", 1)[-1].removesuffix("\r")
-        if (len(line) - len(line.rstrip("\\"))) % 2 == 0:
-            break
+    while index < len(items) and _continues_shell_line(lines[-1]):
         lines.append(items[index])
         index += 1
     return "\n".join(lines), index
+
+
+def _continues_shell_line(value: str) -> bool:
+    line = value.rsplit("\n", 1)[-1].removesuffix("\r")
+    return (len(line) - len(line.rstrip("\\"))) % 2 == 1
 
 
 def _take_redirect_target(
@@ -2222,9 +2259,9 @@ def _argv_redirect(
     allow_missing_target: bool = False,
 ) -> int:
     """Consume redirects in an entry and retain any reader operands beside them."""
-    item = items[index]
-    if "<" not in item and ">" not in item:
+    if "<" not in items[index] and ">" not in items[index]:
         return index
+    item, end = _take_continued_entry(items, index)
     protected, literals = _protect_shell_literals(
         _expand_ansi_c(item), capture_substitutions=True
     )
@@ -2244,7 +2281,6 @@ def _argv_redirect(
         )
     ):
         return index
-    end = index + 1
     if operator:
         if end == len(items):
             if not allow_missing_target:
@@ -2368,12 +2404,12 @@ def _hybrid_argv(
             continue
         item, end = _take_continued_entry(items, script_start)
         text = _without_leading_shell_noops(item)
-        if redirects and (
-            "\\\n" in item or "\\\r\n" in item
-            or any(marker in item for marker in _SUBSTITUTION_OPENERS)
+        if (
+            (reader or redirects) and ("\\\n" in item or "\\\r\n" in item)
+            or redirects and any(marker in item for marker in _SUBSTITUTION_OPENERS)
         ):
             protected, literals = _protect_shell_literals(
-                _expand_ansi_c(text), capture_substitutions=True
+                _expand_printf_subs(_expand_ansi_c(text)), capture_substitutions=True
             )
             tokens = _lex_shell(protected) or []
             if len(tokens) == 1 and tokens[0] not in _WORD_STOP:
@@ -2602,6 +2638,84 @@ def _leading_list_operator(value: str) -> bool:
     )
 
 
+def _join_split_groups(entries: list[tuple[int, str]]) -> Iterator[tuple[int, str]]:
+    """Keep a continued shell group or substitution within its opening entry."""
+    parts: list[str] = []
+    offsets = [0]
+    for _, value in entries:
+        part = value + ("\n" if _continues_shell_line(value) else " ")
+        parts.append(part)
+        offsets.append(offsets[-1] + len(part))
+    text = "".join(parts)
+
+    start = 0
+    while start < len(entries):
+        position, value = entries[start]
+        end = start + 1
+        if "(" in value:
+            syntax: list[int] = []
+            _protect_shell_literals(
+                value, capture_substitutions=True, syntax_offsets=syntax
+            )
+            opening = next(
+                (
+                    offset for offset in syntax
+                    if value[offset] == "(" and _balanced_paren(value, offset) is None
+                ),
+                None,
+            )
+            if opening is not None:
+                close = _balanced_paren(text, offsets[start] + opening)
+                if close is not None:
+                    group = text[offsets[start] + opening : close]
+                    if "\\\n" in group or "\\\r\n" in group:
+                        end = bisect_left(offsets, close, lo=end)
+                        value = text[offsets[start] : offsets[end] - 1]
+        yield position, value
+        start = end
+
+
+def _split_continued_redirects(
+    entries: list[tuple[int, str]],
+) -> Iterator[tuple[int, str]]:
+    """Expose list syntax that follows a redirect target in its final fragment."""
+    items = [value for _, value in entries]
+    start = 0
+    while start < len(entries):
+        position, value = entries[start]
+        if not (
+            _continues_shell_line(value) or "\\\n" in value or "\\\r\n" in value
+        ):
+            yield position, value
+            start += 1
+            continue
+        target, end = _take_continued_entry(items, start)
+        syntax: list[int] = []
+        _protect_shell_literals(
+            target, capture_substitutions=True, syntax_offsets=syntax
+        )
+        boundary = next(
+            (offset for offset in syntax if target[offset] in ";&|"), None
+        )
+        if boundary is not None:
+            prefix = target[:boundary]
+            previous = items[start - 1].rstrip() if start else ""
+            pending = False
+            if previous.endswith((">", "<", ">|", ">&")):
+                protected, literals = _protect_shell_literals(
+                    previous, capture_substitutions=True
+                )
+                tokens = _lex_shell(protected)
+                pending = bool(tokens and _is_redirect(tokens[-1], literals))
+            if pending or _argv_redirect([prefix], 0, []) == 1:
+                yield position, prefix
+                yield entries[end - 1][0], target[boundary:]
+                start = end
+                continue
+        yield position, value
+        start += 1
+
+
 def _command_run_groups(
     entries: list[tuple[int, str]],
 ) -> Iterator[tuple[int, str | list[str]]]:
@@ -2827,6 +2941,14 @@ def _shell_launcher_tail(value: str, tail: list[str]) -> tuple[int, list[str]]:
 def _recognize_command_run(
     entries: list[tuple[int, str]],
 ) -> Iterator[tuple[int, str | list[str]]]:
+    if len(entries) > 1:
+        split_line = any(_continues_shell_line(value) for _, value in entries[:-1])
+        if split_line:
+            entries = list(_join_split_groups(entries))
+        if split_line or any(
+            "\\\n" in value or "\\\r\n" in value for _, value in entries
+        ):
+            entries = list(_split_continued_redirects(entries))
     guarded = any("&&" in value or "||" in value for _, value in entries)
     if guarded or any(_ASSIGN_PREFIX.match(value.lstrip()) for _, value in entries):
         entries = list(_shell_launcher_entries(entries, guarded=guarded))
