@@ -104,9 +104,9 @@ _RSYNC_VALUES = {
     "--rsh",
 }
 _NC_VALUES = {"-i", "-p", "-s", "-w", "-m", "-q", "-W", "-X", "-x"}
-_REDIRECTS = {"<", "<<", "<<<", ">", ">>", "<>", ">|", "&>", ">&"}
+_REDIRECTS = {"<", "<<", "<<<", ">", ">>", "<>", ">|", "&>", ">&", "<&"}
 _FD_REDIRECT = re.compile(
-    r"([0-9]+(?:\\\n[0-9]*)*)(<<<|<<|<>|<|>>|>\||>&|>)(?![<>&])"
+    r"([0-9]+(?:\\\n[0-9]*)*)(<<<|<<|<>|<&|<|>>|>\||>&|>)(?![<>&])"
 )
 _READERS = frozenset(
     {
@@ -164,7 +164,7 @@ _COPY_PROGRAMS = frozenset({"cp", "mv", "install", "rsync"})
 _HYBRID_READERS = _READERS | _COPY_PROGRAMS
 _NON_LITERAL = frozenset("$`~*?[]{}\0")
 _WRITE_REDIRECTS = frozenset({">", ">>", ">|", "&>"})
-_HYBRID_REDIRECTS = _WRITE_REDIRECTS | {"&>>", ">&", "<", "<>", "<<<"}
+_HYBRID_REDIRECTS = _WRITE_REDIRECTS | {"&>>", ">&", "<", "<>", "<<<", "<&"}
 _SUBSTITUTION_OPENERS = ("$(", "`", "<(", ">(")
 _TAR_CLUSTER = frozenset("ctxzjfJkvhpP")
 _COMPRESS_SUFFIX = {"gzip": ".gz", "bzip2": ".bz2", "xz": ".xz", "zstd": ".zst"}
@@ -447,23 +447,164 @@ def _apply_printf(
             return "".join(parts)
 
 
+def _fd_number(value: str | None) -> str | None:
+    """Decimal file descriptor, with leading zeros removed. ``-`` is not one."""
+    if not value or not value.isascii() or not value.isdecimal():
+        return None
+    return value.lstrip("0") or "0"
+
+
+def _printf_redirect_fd(operator: str) -> str:
+    """Descriptor a redirect applies to. Omitted input fds are stdin."""
+    if isinstance(operator, _DescriptorRedirect):
+        return operator.descriptor
+    if str(operator) in {"<", "<<", "<<<", "<>", "<&"}:
+        return "0"
+    return "1"
+
+
 def _printf_keeps_stdout(operator: str, target: str | None) -> bool:
-    """True when a redirect does not capture the stdout ``$(...)`` reads."""
-    if (
-        not isinstance(operator, _DescriptorRedirect)
-        or operator.descriptor in {"", "1"}
-    ):
-        return False
+    """True when a redirect does not capture the stdout ``$(...)`` reads.
+
+    Input redirects leave that pipe alone, except a read-only open of fd 1
+    (``1<``, ``1<<``, ``1<<<``), which replaces it. ``<>`` opens read-write
+    and bash still delivers printf's text to the substitution, including
+    ``1<>``. Duplicating stdout onto itself (``>&1``, ``1>&1``) also leaves
+    the pipe in place. ``<&`` is an input dup: it keeps stdout unless it
+    closes fd 1 or retargets fd 1, and a non-numeric target is an ambiguous
+    redirect that does not run.
+    """
     kind = str(operator)
-    if kind in {"<", "<<", "<<<", "<>"}:
-        return False
+    source = _printf_redirect_fd(operator)
     if kind == ">&":
-        # Duplicating or closing a non-stdout descriptor leaves stdout intact.
-        return target in {None, "-"} or bool(target and target.lstrip("0").isdigit())
+        duplicated = _fd_number(target)
+        if source in {"", "1"}:
+            return duplicated == "1"
+        return target in {None, "-"} or duplicated is not None
+    if kind == "<&":
+        duplicated = _fd_number(target)
+        if duplicated is None and target != "-":
+            return False
+        if source == "1":
+            return duplicated == "1"
+        return True
+    if kind in {"<", "<<", "<<<"} and source == "1":
+        return False
+    if kind in {"<", "<<", "<<<", "<>"}:
+        return True
+    if source in {"", "1"}:
+        return False
     return kind in _WRITE_REDIRECTS
 
 
-def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
+def _printf_redirect_target(target: str, token: str | None) -> str:
+    """Re-emit a redirect target without freezing expansions.
+
+    ``shlex.quote`` is right for a literal path. A ``$`` or backtick that is
+    still in the lexer token expands; quoting it would hide ``<$F`` after
+    ``F=./config``. A dollar sign from a single-quoted literal is only in the
+    restored word, so it stays quoted.
+    """
+    source = token if token is not None else target
+    if any(char in source for char in "$`"):
+        if any(char.isspace() for char in target) or any(
+            char in target for char in "\"'\\|&;()<>"
+        ):
+            escaped = target.replace("\\", "\\\\").replace('"', '\\"')
+            return f'"{escaped}"'
+        return target
+    return shlex.quote(target)
+
+
+def _printf_stdin_suffix(
+    operator: str, target: str | None, token: str | None = None
+) -> str:
+    """Shell text that keeps an fd-0 ``<`` / ``<>`` read after printf is folded."""
+    kind = str(operator)
+    if kind not in {"<", "<>"} or not target:
+        return ""
+    if _printf_redirect_fd(operator) not in {"", "0"}:
+        return ""
+    return f" {kind}{_printf_redirect_target(target, token)}"
+
+
+def _heredoc_body_is_static(body: str) -> bool:
+    """True when a here-document body is one stdin token, not a command.
+
+    Multi-word and multi-line bodies stay in the command text. The execution
+    parser still sees them, which is how a here-document that contains
+    ``cat ./config`` remains visible. A single static token such as ``x`` is
+    only stdin data.
+    """
+    if any(char in body for char in "$`\\;|&()<>\"'#"):
+        return False
+    stripped = body.strip(" \t\r\n")
+    return bool(stripped) and not any(char.isspace() for char in stripped)
+
+
+def _without_static_heredoc_bodies(value: str) -> str:
+    """Drop here-document bodies that are stdin data, not shell commands."""
+    parts: list[str] = []
+    index = 0
+    length = len(value)
+    single = False
+    double = False
+    while index < length:
+        char = value[index]
+        if single:
+            parts.append(char)
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if char == "\\" and not double:
+            parts.append(value[index : index + 2])
+            index += 2
+            continue
+        if char == "'" and not double:
+            single = True
+            parts.append(char)
+            index += 1
+            continue
+        if char == '"':
+            double = not double
+            parts.append(char)
+            index += 1
+            continue
+        if (
+            not double
+            and value.startswith("<<", index)
+            and not value.startswith("<<<", index)
+            and (redirect := _HEREDOC_REDIRECT.match(value, index))
+        ):
+            line_end = value.find("\n", redirect.end())
+            if line_end != -1:
+                try:
+                    delimiter = shlex.split(redirect["word"])[0]
+                except (ValueError, IndexError):
+                    delimiter = ""
+                tabs = r"\t*" if redirect["tabs"] else ""
+                terminator = re.compile(
+                    rf"(?m)^{tabs}{re.escape(delimiter)}(?:\n|$)"
+                )
+                match = terminator.search(value, line_end + 1) if delimiter else None
+                if match is not None and _heredoc_body_is_static(
+                    value[line_end + 1 : match.start()]
+                ):
+                    parts.append(value[index:line_end])
+                    index = match.end()
+                    continue
+        parts.append(char)
+        index += 1
+    return "".join(parts)
+
+
+def _static_printf_parts(
+    body: str, *, allow_command: bool = False
+) -> tuple[str, str] | None:
+    """Printf text and fd-0 file redirects that must stay attached to it."""
+    body = _without_static_heredoc_bodies(body)
+    saved: list[str] = []
     if any(char in _SHELL_PUNCTUATION + "`" for char in body):
         protected, literals = _protect_shell_literals(body, capture_substitutions=True)
         tokens = _lex_shell(protected) or []
@@ -476,7 +617,8 @@ def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
             for token in tokens
         ):
             # Folding a printf must not erase commands in the same substitution.
-            return _static_printf_after_exports(body) if allow_command else None
+            output = _static_printf_after_exports(body) if allow_command else None
+            return None if output is None else (output, "")
         words = []
         source = iter(tokens)
         for token in source:
@@ -484,9 +626,9 @@ def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
             if not _is_redirect(token, literals):
                 words.append(word)
                 continue
-            # Stdout redirects and reads still carry evidence. Other descriptors
-            # (a closed fd, a dup, or a write that is not stdout) do not capture
-            # the format text command substitution would see.
+            # Stdout captures still block folding. Input redirects do not, but
+            # an fd-0 file open has to be reattached or the read disappears
+            # with the substitution.
             target_token = next(source, None)
             target = (
                 _restore_shell_word(target_token, literals)
@@ -495,6 +637,8 @@ def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
             )
             if not _printf_keeps_stdout(word, target):
                 return None
+            if piece := _printf_stdin_suffix(word, target, target_token):
+                saved.append(piece)
     else:
         try:
             words = shlex.split(body, posix=True)
@@ -502,8 +646,16 @@ def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
             return None
     result = _static_printf_words(words, allow_command=allow_command)
     if result is None and allow_command:
-        return _static_printf_after_exports(body)
-    return result
+        result = _static_printf_after_exports(body)
+        saved = []
+    if result is None:
+        return None
+    return result, "".join(saved)
+
+
+def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
+    folded = _static_printf_parts(body, allow_command=allow_command)
+    return None if folded is None else folded[0]
 
 
 def _static_printf_words(words: list[str], *, allow_command: bool) -> str | None:
@@ -886,8 +1038,10 @@ def _heredoc_command_runs_shell(header: str) -> bool:
     return bool(invoked and posixpath.basename(invoked[0]).lower() in _SHELLS)
 
 
-def _fold_printf_substitution(body: str, *, allow_absolute: bool) -> str | None:
-    """Return printf's stdout when ``body`` is a static printf command."""
+def _fold_printf_substitution(
+    body: str, *, allow_absolute: bool
+) -> tuple[str, str] | None:
+    """Return printf's stdout and any fd-0 redirects the fold must keep."""
     prefixes = (
         (
             "printf",
@@ -907,7 +1061,8 @@ def _fold_printf_substitution(body: str, *, allow_absolute: bool) -> str | None:
         if allow_absolute
         else ("printf",)
     )
-    candidate = body.lstrip().startswith(prefixes)
+    head = body.lstrip()
+    candidate = head.startswith(prefixes)
     if not candidate and allow_absolute:
         try:
             words = shlex.split(body, posix=True)
@@ -920,13 +1075,59 @@ def _fold_printf_substitution(body: str, *, allow_absolute: bool) -> str | None:
             ["command"],
             ["builtin"],
         )
+    # ``</dev/null printf`` and ``0</dev/null printf`` still run printf.
+    if not candidate and (
+        head[:1] in "<>"
+        or re.match(r"[0-9]+(?:<<<|<<|<>|<&|<|>>|>\||>&|>)", head)
+    ):
+        candidate = True
     if not candidate:
         return None
-    output = _static_printf(body, allow_command=allow_absolute)
-    if output is None:
+    folded = _static_printf_parts(body, allow_command=allow_absolute)
+    if folded is None:
         return None
+    output, suffix = folded
     # Command substitution drops NUL bytes from the output.
-    return output.replace("\0", "")
+    return output.replace("\0", ""), suffix
+
+
+def _substitution_word_continues(value: str, end: int) -> bool:
+    """True when text glued to ``$(...)`` is part of the same word."""
+    if end >= len(value):
+        return False
+    return value[end] not in " \t\r\n;|&()<>"
+
+
+def _double_quoted_suffix_fits(value: str, index: int) -> bool:
+    """True when a redirect can sit just outside the closing double quote.
+
+    ``index`` is the first character after the substitution, still inside
+    the quotes. Gluing more text after the closing quote (``"$(...)"extra``)
+    would be split by a redirect, so the substitution is left in place.
+    """
+    length = len(value)
+    while index < length:
+        char = value[index]
+        if char == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if char == '"':
+            nxt = index + 1
+            return nxt >= length or value[nxt] in " \t\r\n;|&()<>"
+        if value.startswith(("$(", "<(", ">("), index):
+            end = _balanced_paren(value, index + 1)
+            if end is None:
+                return False
+            index = end
+            continue
+        if char == "`":
+            nxt = value.find("`", index + 1)
+            if nxt < 0:
+                return False
+            index = nxt + 1
+            continue
+        index += 1
+    return False
 
 
 def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
@@ -936,6 +1137,7 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
     length = len(value)
     single = False
     double = False
+    pending = ""
     while index < length:
         char = value[index]
         if single:
@@ -954,8 +1156,12 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
             index += 1
             continue
         if char == '"':
+            closing = double
             double = not double
             parts.append(char)
+            if closing and pending:
+                parts.append(pending)
+                pending = ""
             index += 1
             continue
         if value.startswith("$(", index):
@@ -966,11 +1172,25 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
                 body = _expand_printf_subs(
                     value[index + 2 : end - 1], allow_absolute=allow_absolute
                 )
-                output = _fold_printf_substitution(
+                folded = _fold_printf_substitution(
                     body, allow_absolute=allow_absolute
                 )
-                if output is not None:
-                    parts.append(_quote_expansion(output, double))
+                if folded is not None:
+                    output, suffix = folded
+                    attach = True
+                    if suffix:
+                        if double:
+                            attach = _double_quoted_suffix_fits(value, end)
+                        elif _substitution_word_continues(value, end):
+                            attach = False
+                    if attach:
+                        parts.append(_quote_expansion(output, double))
+                        if suffix and double:
+                            pending += suffix
+                        elif suffix:
+                            parts.append(suffix)
+                    else:
+                        parts.append("$(" + body + ")")
                 else:
                     parts.append("$(" + body + ")")
                 index = end
@@ -2384,6 +2604,30 @@ def _hybrid_head(value: str, redirects: list[str]) -> tuple[list[str], bool, str
     )
 
 
+def _leading_word_redirects(
+    tokens: list[str], literals: dict[str, str]
+) -> list[tuple[str, str]] | None:
+    """A single operand followed only by redirect/target pairs."""
+    if (
+        len(tokens) < 3
+        or not tokens[0]
+        or tokens[0] in _WORD_STOP
+        or _is_redirect(tokens[0], literals)
+    ):
+        return None
+    pairs: list[tuple[str, str]] = []
+    index = 1
+    while index < len(tokens):
+        if not _is_redirect(tokens[index], literals) or index + 1 >= len(tokens):
+            return None
+        target = tokens[index + 1]
+        if not target or target in _WORD_STOP or _is_redirect(target, literals):
+            return None
+        pairs.append((tokens[index], target))
+        index += 2
+    return pairs
+
+
 def _hybrid_argv(
     items: list[str], *, allow_missing_target: bool = False
 ) -> tuple[list[str], list[str]] | None:
@@ -2446,6 +2690,20 @@ def _hybrid_argv(
             tokens = _lex_shell(protected) or []
             if len(tokens) == 1 and tokens[0] not in _WORD_STOP:
                 operands.append(_hybrid_word(tokens[0], literals))
+                first_tokenized |= not operand_count
+                tokenized_operands = True
+                script_start = end
+                continue
+            # Folding printf reattaches an fd-0 read after the operand.
+            # ``./config </dev/null`` is still that one continued argument.
+            if pairs := _leading_word_redirects(tokens, literals):
+                operands.append(_hybrid_word(tokens[0], literals))
+                for operator, target in pairs:
+                    _append_redirect(
+                        redirects,
+                        _restore_shell_word(operator, literals),
+                        _hybrid_word(target, literals),
+                    )
                 first_tokenized |= not operand_count
                 tokenized_operands = True
                 script_start = end
@@ -3350,7 +3608,7 @@ def _separate_control_tokens(tokens: list[str]) -> list[str]:
             "\n" in token or re.search(r"\)[);&|<>]|[;&|][()]", token)
         ):
             parts = re.findall(
-                r"&&|\|\||\|&|&>>?|<<<|<<|<>|>>|>\||>&|[();&|<>\n]", token
+                r"&&|\|\||\|&|&>>?|<<<|<<|<>|<&|>>|>\||>&|[();&|<>\n]", token
             )
         for part in parts:
             if part == "\n" and separated and separated[-1] in _PIPES | {"&&", "||"}:
