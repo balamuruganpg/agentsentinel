@@ -447,6 +447,22 @@ def _apply_printf(
             return "".join(parts)
 
 
+def _printf_keeps_stdout(operator: str, target: str | None) -> bool:
+    """True when a redirect does not capture the stdout ``$(...)`` reads."""
+    if (
+        not isinstance(operator, _DescriptorRedirect)
+        or operator.descriptor in {"", "1"}
+    ):
+        return False
+    kind = str(operator)
+    if kind in {"<", "<<", "<<<", "<>"}:
+        return False
+    if kind == ">&":
+        # Duplicating or closing a non-stdout descriptor leaves stdout intact.
+        return target in {None, "-"} or bool(target and target.lstrip("0").isdigit())
+    return kind in _WRITE_REDIRECTS
+
+
 def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
     if any(char in _SHELL_PUNCTUATION + "`" for char in body):
         protected, literals = _protect_shell_literals(body, capture_substitutions=True)
@@ -468,13 +484,16 @@ def _static_printf(body: str, *, allow_command: bool = False) -> str | None:
             if not _is_redirect(token, literals):
                 words.append(word)
                 continue
-            # Only discard redirects with no read or write evidence to preserve.
-            if (
-                not isinstance(word, _DescriptorRedirect)
-                or word.descriptor == "1"
-                or word not in _WRITE_REDIRECTS
-                or next(source, None) != "/dev/null"
-            ):
+            # Stdout redirects and reads still carry evidence. Other descriptors
+            # (a closed fd, a dup, or a write that is not stdout) do not capture
+            # the format text command substitution would see.
+            target_token = next(source, None)
+            target = (
+                _restore_shell_word(target_token, literals)
+                if target_token is not None
+                else None
+            )
+            if not _printf_keeps_stdout(word, target):
                 return None
     else:
         try:
@@ -867,13 +886,8 @@ def _heredoc_command_runs_shell(header: str) -> bool:
     return bool(invoked and posixpath.basename(invoked[0]).lower() in _SHELLS)
 
 
-def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
-    """Replace a static ``$(printf ...)`` with the text printf would write."""
-    parts: list[str] = []
-    index = 0
-    length = len(value)
-    single = False
-    double = False
+def _fold_printf_substitution(body: str, *, allow_absolute: bool) -> str | None:
+    """Return printf's stdout when ``body`` is a static printf command."""
     prefixes = (
         (
             "printf",
@@ -893,6 +907,35 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
         if allow_absolute
         else ("printf",)
     )
+    candidate = body.lstrip().startswith(prefixes)
+    if not candidate and allow_absolute:
+        try:
+            words = shlex.split(body, posix=True)
+        except ValueError:
+            words = []
+        assignments = 0
+        while assignments < len(words) and _ASSIGN_PREFIX.match(words[assignments]):
+            assignments += 1
+        candidate = assignments > 0 and words[assignments : assignments + 1] in (
+            ["command"],
+            ["builtin"],
+        )
+    if not candidate:
+        return None
+    output = _static_printf(body, allow_command=allow_absolute)
+    if output is None:
+        return None
+    # Command substitution drops NUL bytes from the output.
+    return output.replace("\0", "")
+
+
+def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
+    """Replace a static ``$(printf ...)`` with the text printf would write."""
+    parts: list[str] = []
+    index = 0
+    length = len(value)
+    single = False
+    double = False
     while index < length:
         char = value[index]
         if single:
@@ -918,31 +961,20 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
         if value.startswith("$(", index):
             end = _balanced_paren(value, index + 1)
             if end is not None:
-                body = value[index + 2 : end - 1]
-                candidate = body.lstrip().startswith(prefixes)
-                if not candidate and allow_absolute:
-                    try:
-                        words = shlex.split(body, posix=True)
-                    except ValueError:
-                        words = []
-                    assignments = 0
-                    while assignments < len(words) and _ASSIGN_PREFIX.match(
-                        words[assignments]
-                    ):
-                        assignments += 1
-                    candidate = (
-                        assignments > 0
-                        and words[assignments : assignments + 1]
-                        in (["command"], ["builtin"])
-                    )
-                if candidate:
-                    output = _static_printf(body, allow_command=allow_absolute)
-                    if output is not None:
-                        # Command substitution drops NUL bytes from the output.
-                        output = output.replace("\0", "")
-                        parts.append(_quote_expansion(output, double))
-                        index = end
-                        continue
+                # The body is its own shell context, so nested quotes must not
+                # toggle the quotes that surround this substitution.
+                body = _expand_printf_subs(
+                    value[index + 2 : end - 1], allow_absolute=allow_absolute
+                )
+                output = _fold_printf_substitution(
+                    body, allow_absolute=allow_absolute
+                )
+                if output is not None:
+                    parts.append(_quote_expansion(output, double))
+                else:
+                    parts.append("$(" + body + ")")
+                index = end
+                continue
         parts.append(char)
         index += 1
     return "".join(parts)
@@ -2709,7 +2741,23 @@ def _split_continued_redirects(
                 pending = bool(tokens and _is_redirect(tokens[-1], literals))
             if pending or _argv_redirect([prefix], 0, []) == 1:
                 yield position, prefix
-                yield entries[end - 1][0], target[boundary:]
+                rest = target[boundary:]
+                if rest.startswith(("&&", "||")):
+                    operator, command = rest[:2], rest[2:]
+                elif rest.startswith(";"):
+                    operator, command = ";", rest[1:]
+                else:
+                    operator, command = "", ""
+                command = command.lstrip(" \t")
+                # The reader head shares this fragment with the separator, but
+                # its operand is still in the following entries. Keep the head
+                # as its own word so those entries can attach.
+                mark = entries[end - 1][0]
+                if operator and command:
+                    yield mark, operator
+                    yield mark, command
+                else:
+                    yield mark, rest
                 start = end
                 continue
         yield position, value
@@ -2823,6 +2871,42 @@ def _ends_with_guard(value: str) -> bool:
     return False
 
 
+def _opens_with_redirect(value: str) -> bool:
+    text = _without_leading_shell_noops(value).lstrip(" \t\r")
+    if not text or text[:1] in {";", "&", "|"}:
+        return False
+    tokens, literals = _execution_tokens(text, capture_substitutions=True)
+    return bool(tokens) and _is_redirect(tokens[0], literals)
+
+
+def _ends_with_redirect_operator(value: str) -> bool:
+    tokens, literals = _execution_tokens(value, capture_substitutions=True)
+    return bool(tokens) and _is_redirect(tokens[-1], literals)
+
+
+def _can_take_trailing_redirect(value: str) -> bool:
+    """The last simple command of a list can still own a detached redirect."""
+    tokens, literals = _execution_tokens(value, capture_substitutions=True)
+    tokens = _separate_control_tokens(tokens)
+    if not tokens or tokens[-1] in _LIST_END | _PIPES:
+        return False
+    if _is_redirect(tokens[-1], literals):
+        return False
+    return any(token in {";", "&&", "||"} for token in tokens)
+
+
+def _continued_redirect_word(value: str) -> bool:
+    """A redirect target is unfinished because its word ends in a continuation."""
+    if not _continues_shell_line(value):
+        return False
+    head = value.rstrip("\\")
+    tokens, literals = _execution_tokens(head, capture_substitutions=True)
+    return bool(tokens) and (
+        _is_redirect(tokens[-1], literals)
+        or (len(tokens) >= 2 and _is_redirect(tokens[-2], literals))
+    )
+
+
 def _append_shell_fragment(value: str, fragment: str) -> str:
     """Append shell syntax before trailing comments."""
     if "#" in value:
@@ -2857,6 +2941,31 @@ def _shell_launcher_entries(
                 value = _append_shell_fragment(value, " ".join(fragments))
                 index += count
         yield position, value
+
+
+def _quote_shell_fragment(word: str) -> str:
+    """Quote an argv word without wrapping a fragment that is already one word."""
+    quoted = "'" in word or '"' in word
+    if quoted and _unmatched_quote(word) is None:
+        tokens = _lex_shell(word)
+        if tokens is not None and len(tokens) == 1:
+            return word
+    return shlex.quote(word)
+
+
+def _join_shell_argv(words: list[str]) -> str:
+    return " ".join(_quote_shell_fragment(word) for word in words)
+
+
+def _complete_script_operand(
+    text: str, tail: list[str], consumed: int
+) -> tuple[str, int]:
+    """Pull later fragments into a ``-c`` operand whose quotes are still open."""
+    while consumed < len(tail) and _unmatched_quote(text) is not None:
+        nxt = tail[consumed]
+        text += "\n" + nxt if _continues_shell_line(text) else " " + nxt
+        consumed += 1
+    return text, consumed
 
 
 def _shell_launcher_tail(value: str, tail: list[str]) -> tuple[int, list[str]]:
@@ -2918,12 +3027,19 @@ def _shell_launcher_tail(value: str, tail: list[str]) -> tuple[int, list[str]]:
                 if script == len(invoked) - 1:
                     if consumed == len(tail):
                         return 0, []
-                    argv.append(tail[consumed])
-                    consumed += 1
+                    script_text, consumed = _complete_script_operand(
+                        tail[consumed], tail, consumed + 1
+                    )
+                    argv.append(script_text)
+                while consumed < len(tail):
+                    end = _argv_redirect(tail, consumed, redirects)
+                    if end == consumed:
+                        break
+                    consumed = end
                 if redirects:
                     fragments.append(_argv_shell_text(redirects))
                 if argv:
-                    fragments.append(shlex.join(argv))
+                    fragments.append(_join_shell_argv(argv))
                 return consumed, fragments
             check_script = False
         if consumed == len(tail):
@@ -2961,6 +3077,13 @@ def _recognize_command_run(
         if isinstance(item, str) and not fragment:
             continue
         if previous is not None:
+            if (
+                isinstance(previous, str)
+                and isinstance(item, str)
+                and _continued_redirect_word(previous)
+            ):
+                previous += "\n" + fragment
+                continue
             if fragment.lstrip(" \t\r").startswith(("&&", "||")):
                 text = (
                     _argv_shell_text(previous)
@@ -2972,6 +3095,22 @@ def _recognize_command_run(
             if isinstance(previous, str) and _ends_with_guard(previous):
                 text = _argv_shell_text(item) if isinstance(item, list) else item
                 previous += "\n" + text
+                continue
+            if (
+                isinstance(previous, str)
+                and isinstance(item, str)
+                and _can_take_trailing_redirect(previous)
+                and _opens_with_redirect(fragment)
+            ):
+                previous = _append_shell_fragment(previous, fragment)
+                continue
+            if (
+                isinstance(previous, str)
+                and isinstance(item, str)
+                and fragment
+                and _ends_with_redirect_operator(previous)
+            ):
+                previous = _append_shell_fragment(previous, fragment)
                 continue
             yield previous_position, previous
         previous_position, previous = position, item
