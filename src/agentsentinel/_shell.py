@@ -528,27 +528,175 @@ def _printf_stdin_suffix(
     return f" {kind}{_printf_redirect_target(target, token)}"
 
 
-def _heredoc_body_is_static(body: str) -> bool:
-    """True when a here-document body is one stdin token, not a command.
+# Identity of the pipe ``$(...)`` reads. Copies compare with ``is``.
+_SUBSTITUTION_PIPE = object()
 
-    Multi-word and multi-line bodies stay in the command text. The execution
-    parser still sees them, which is how a here-document that contains
-    ``cat ./config`` remains visible. A single static token such as ``x`` is
-    only stdin data.
+
+class _PrintfFds:
+    """Descriptor table for one command inside a substitution.
+
+    Folding is valid only when every redirect succeeds and fd 1 is still the
+    substitution pipe. A self-dup (``N<&N`` or ``N>&N``, including a move
+    ``N-``) succeeds even when N is closed and does not close it. ``<>`` on
+    fd 1 leaves that pipe in place; bash still delivers printf's text.
     """
-    if any(char in body for char in "$`\\;|&()<>\"'#"):
+
+    def __init__(self) -> None:
+        self._open: dict[str, object] = {
+            "0": object(),
+            "1": _SUBSTITUTION_PIPE,
+            "2": object(),
+        }
+        self.failed = False
+
+    def keeps_stdout(self) -> bool:
+        return not self.failed and self._open.get("1") is _SUBSTITUTION_PIPE
+
+    def apply(
+        self, operator: str, target: str | None, *, process: bool = False
+    ) -> bool:
+        if self.failed:
+            return False
+        kind = str(operator)
+        dest = _printf_redirect_fd(operator)
+        if kind in {"<&", ">&"}:
+            return self._duplicate(dest, target, kind)
+        if kind in {"&>", "&>>"}:
+            opened = object()
+            self._open["1"] = opened
+            self._open["2"] = opened
+            return True
+        if process or kind in {"<", "<<", "<<<", "<>", ">", ">>", ">|"}:
+            # Read-write on fd 1 does not replace the substitution pipe.
+            if kind == "<>" and dest == "1" and not process:
+                return True
+            self._open[dest] = object()
+            return True
+        self.failed = True
         return False
-    stripped = body.strip(" \t\r\n")
-    return bool(stripped) and not any(char.isspace() for char in stripped)
+
+    def _duplicate(self, dest: str, target: str | None, kind: str) -> bool:
+        if target is None:
+            self.failed = True
+            return False
+        if target == "-":
+            self._open.pop(dest, None)
+            return True
+        move = len(target) > 1 and target.endswith("-")
+        source = _fd_number(target[:-1] if move else target)
+        if source is None:
+            # ``>&file`` on stdout sends both stdout and stderr to the file.
+            # Any other descriptor makes that form an ambiguous redirect.
+            if kind == ">&" and dest == "1":
+                opened = object()
+                self._open["1"] = opened
+                self._open["2"] = opened
+                return True
+            self.failed = True
+            return False
+        if source == dest:
+            return True
+        if source not in self._open:
+            self.failed = True
+            return False
+        self._open[dest] = self._open[source]
+        if move:
+            self._open.pop(source, None)
+        return True
 
 
-def _without_static_heredoc_bodies(value: str) -> str:
-    """Drop here-document bodies that are stdin data, not shell commands."""
+def _process_source(token: str | None, literals: dict[str, str]) -> str | None:
+    """Original ``<(...)`` text when the redirect target is exactly that."""
+    if token is None:
+        return None
+    expansion = literals.get(token)
+    if isinstance(expansion, _ShellSubstitution) and expansion.source.startswith(
+        "<("
+    ):
+        return expansion.source
+    return None
+
+
+def _process_stdin_suffix(operator: str, source: str) -> str:
+    """Re-emit a process substitution without gluing it into ``<<``."""
+    kind = str(operator)
+    descriptor = _printf_redirect_fd(operator)
+    if descriptor in {"", "0"}:
+        return f" {kind} {source}"
+    return f" {descriptor}{kind} {source}"
+
+
+def _find_heredoc_end(
+    value: str, start: int, delimiter: str, *, tabs: bool
+) -> tuple[int, int] | None:
+    """Return the body end and the index just past a heredoc terminator."""
+    tab = r"\t*" if tabs else ""
+    match = re.compile(rf"(?m)^{tab}{re.escape(delimiter)}(?:\n|$)").search(
+        value, start
+    )
+    if match is None:
+        return None
+    return match.start(), match.end()
+
+
+def _heredoc_expansions(body: str) -> str:
+    """Command substitutions an unquoted here-document body still runs."""
+    parts: list[str] = []
+    index = 0
+    length = len(body)
+    while index < length:
+        if body[index] == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if body.startswith("$((", index):
+            end = _balanced_paren(body, index + 1)
+            index = length if end is None else end
+            continue
+        if body.startswith(("$(", "<(", ">("), index):
+            end = _balanced_paren(body, index + 1)
+            if end is None:
+                parts.append(body[index:])
+                break
+            parts.append(body[index:end])
+            index = end
+            continue
+        if body[index] == "`":
+            backticks = _BACKTICK_BODY.match(body, index)
+            if backticks is None:
+                parts.append(body[index:])
+                break
+            parts.append(backticks.group(0))
+            index = backticks.end()
+            continue
+        index += 1
+    return " ".join(parts)
+
+
+def _text_follows_heredoc(value: str, index: int) -> bool:
+    """True when the next command must stay on its own line."""
+    length = len(value)
+    while index < length and value[index] in " \t\r":
+        index += 1
+    return index < length and value[index] != ")"
+
+
+def _strip_heredoc_bodies(value: str) -> str:
+    """Drop here-document bodies that are stdin data, not shell commands.
+
+    A quoted delimiter suppresses expansion, so the body is discarded. An
+    unquoted body keeps command substitutions, which bash still runs, on the
+    delimiter's line. A newline is reinserted only when another command
+    follows the terminator; otherwise that command would be glued to the
+    delimiter, or a printf inside ``$(...)`` would keep a separating newline
+    and refuse to fold. A shell command still executes its body.
+    """
     parts: list[str] = []
     index = 0
     length = len(value)
     single = False
     double = False
+    pending: list[tuple[str, bool, bool]] = []
+    line_start = 0
     while index < length:
         char = value[index]
         if single:
@@ -557,7 +705,9 @@ def _without_static_heredoc_bodies(value: str) -> str:
                 single = False
             index += 1
             continue
-        if char == "\\" and not double:
+        if char == "\\" and index + 1 < length and (
+            not double or value[index + 1] in "\"\\$`\n"
+        ):
             parts.append(value[index : index + 2])
             index += 2
             continue
@@ -571,29 +721,77 @@ def _without_static_heredoc_bodies(value: str) -> str:
             parts.append(char)
             index += 1
             continue
+        if value.startswith("$(", index) or (
+            not double and value.startswith(("<(", ">("), index)
+        ):
+            end = _balanced_paren(value, index + 1)
+            if end is not None:
+                inner = _strip_heredoc_bodies(value[index + 2 : end - 1])
+                parts.append(f"{value[index : index + 2]}{inner})")
+                index = end
+                continue
+        if char == "`" and (backticks := _BACKTICK_BODY.match(value, index)):
+            inner = _strip_heredoc_bodies(backticks.group(1))
+            parts.append(f"`{inner}`")
+            index = backticks.end()
+            continue
         if (
             not double
             and value.startswith("<<", index)
             and not value.startswith("<<<", index)
             and (redirect := _HEREDOC_REDIRECT.match(value, index))
         ):
-            line_end = value.find("\n", redirect.end())
-            if line_end != -1:
-                try:
-                    delimiter = shlex.split(redirect["word"])[0]
-                except (ValueError, IndexError):
-                    delimiter = ""
-                tabs = r"\t*" if redirect["tabs"] else ""
-                terminator = re.compile(
-                    rf"(?m)^{tabs}{re.escape(delimiter)}(?:\n|$)"
-                )
-                match = terminator.search(value, line_end + 1) if delimiter else None
-                if match is not None and _heredoc_body_is_static(
-                    value[line_end + 1 : match.start()]
-                ):
-                    parts.append(value[index:line_end])
-                    index = match.end()
-                    continue
+            word = redirect["word"]
+            try:
+                delimiter = shlex.split(word)[0]
+            except (ValueError, IndexError):
+                delimiter = ""
+            literal = any(item in word for item in "'\"\\")
+            pending.append((delimiter, literal, bool(redirect["tabs"])))
+            parts.append(value[index : redirect.end()])
+            index = redirect.end()
+            continue
+        if char == "\n" and not double:
+            if not pending:
+                parts.append("\n")
+            else:
+                header = _HEREDOC_REDIRECT.sub("", value[line_start:index])
+                if _heredoc_command_runs_shell(header):
+                    parts.append("\n")
+                    pending.clear()
+                else:
+                    body_at = index + 1
+                    residues: list[str] = []
+                    complete = True
+                    for delimiter, literal, tabs in pending:
+                        found = (
+                            _find_heredoc_end(
+                                value, body_at, delimiter, tabs=tabs
+                            )
+                            if delimiter
+                            else None
+                        )
+                        if found is None:
+                            complete = False
+                            break
+                        if not literal:
+                            residue = _heredoc_expansions(value[body_at : found[0]])
+                            if residue:
+                                residues.append(residue)
+                        body_at = found[1]
+                    pending.clear()
+                    if complete:
+                        if residues:
+                            parts.append(" " + " ".join(residues))
+                        if _text_follows_heredoc(value, body_at):
+                            parts.append("\n")
+                        index = body_at
+                        line_start = index
+                        continue
+                    parts.append("\n")
+            line_start = index + 1
+            index += 1
+            continue
         parts.append(char)
         index += 1
     return "".join(parts)
@@ -603,13 +801,11 @@ def _static_printf_parts(
     body: str, *, allow_command: bool = False
 ) -> tuple[str, str] | None:
     """Printf text and fd-0 file redirects that must stay attached to it."""
-    body = _without_static_heredoc_bodies(body)
+    body = _strip_heredoc_bodies(body)
     saved: list[str] = []
     if any(char in _SHELL_PUNCTUATION + "`" for char in body):
         protected, literals = _protect_shell_literals(body, capture_substitutions=True)
         tokens = _lex_shell(protected) or []
-        if any(_word_substitutions(tokens, literals)):
-            return None
         if any(
             token
             and all(char in _SHELL_PUNCTUATION for char in token)
@@ -620,25 +816,37 @@ def _static_printf_parts(
             output = _static_printf_after_exports(body) if allow_command else None
             return None if output is None else (output, "")
         words = []
-        source = iter(tokens)
-        for token in source:
+        fds = _PrintfFds()
+        source_tokens = iter(tokens)
+        for token in source_tokens:
             word = _restore_shell_word(token, literals)
             if not _is_redirect(token, literals):
+                if any(_word_substitutions([token], literals)):
+                    return None
                 words.append(word)
                 continue
-            # Stdout captures still block folding. Input redirects do not, but
-            # an fd-0 file open has to be reattached or the read disappears
-            # with the substitution.
-            target_token = next(source, None)
-            target = (
-                _restore_shell_word(target_token, literals)
-                if target_token is not None
-                else None
-            )
-            if not _printf_keeps_stdout(word, target):
+            # An fd-0 file open has to be reattached or the read disappears
+            # with the substitution. A process substitution is stdin data.
+            target_token = next(source_tokens, None)
+            if target_token is None:
+                if not _printf_keeps_stdout(word, None):
+                    return None
+                continue
+            process = _process_source(target_token, literals)
+            if process is not None and str(word) in {"<", "<>"}:
+                if not fds.apply(word, process, process=True):
+                    return None
+                saved.append(_process_stdin_suffix(word, process))
+                continue
+            if any(_word_substitutions([target_token], literals)):
+                return None
+            target = _restore_shell_word(target_token, literals)
+            if not fds.apply(word, target):
                 return None
             if piece := _printf_stdin_suffix(word, target, target_token):
                 saved.append(piece)
+        if not fds.keeps_stdout():
+            return None
     else:
         try:
             words = shlex.split(body, posix=True)
@@ -662,8 +870,11 @@ def _static_printf_words(words: list[str], *, allow_command: bool) -> str | None
     if allow_command:
         while words and _ASSIGN_PREFIX.match(words[0]):
             words = words[1:]
-    if allow_command and words[:1] in (["command"], ["builtin"]):
+    # ``command`` and ``builtin`` select the shell printf even when the
+    # absolute ``/bin/printf`` form is not being folded.
+    if words[:1] in (["command"], ["builtin"]):
         executable = 0
+        wrapper = ""
         while executable < len(words) and words[executable] in {"command", "builtin"}:
             wrapper = words[executable]
             executable += 1
@@ -674,10 +885,16 @@ def _static_printf_words(words: list[str], *, allow_command: bool) -> str | None
                 executable += 1
         if executable < len(words) and (
             words[executable] == "printf"
-            or (wrapper == "command" and words[executable].startswith("/"))
+            or (
+                allow_command
+                and wrapper == "command"
+                and words[executable].startswith("/")
+            )
         ):
             words = words[executable:]
     if len(words) < 2 or posixpath.basename(words[0]) != "printf":
+        return None
+    if not allow_command and words[0] != "printf":
         return None
     return _apply_printf(
         _decode_printf_escapes(words[1]), words[2:], allow_plain_b=allow_command
@@ -1042,25 +1259,25 @@ def _fold_printf_substitution(
     body: str, *, allow_absolute: bool
 ) -> tuple[str, str] | None:
     """Return printf's stdout and any fd-0 redirects the fold must keep."""
-    prefixes = (
-        (
-            "printf",
+    prefixes: tuple[str, ...] = (
+        "printf",
+        "command",
+        "'command",
+        '"command',
+        "builtin",
+        "'builtin",
+        '"builtin',
+    )
+    if allow_absolute:
+        prefixes = (
+            *prefixes,
             "/",
             "'/",
             '"/',
-            "command",
-            "'command",
-            '"command',
-            "builtin",
-            "'builtin",
-            '"builtin',
             "export",
             "'export",
             '"export',
         )
-        if allow_absolute
-        else ("printf",)
-    )
     head = body.lstrip()
     candidate = head.startswith(prefixes)
     if not candidate and allow_absolute:
@@ -1130,6 +1347,38 @@ def _double_quoted_suffix_fits(value: str, index: int) -> bool:
     return False
 
 
+def _unescape_backtick(body: str) -> str:
+    """Undo the backslash escapes bash removes inside backticks."""
+    return re.sub(r"\\([\\`$])", r"\1", body)
+
+
+def _splice_printf(
+    parts: list[str],
+    pending: str,
+    value: str,
+    end: int,
+    output: str,
+    suffix: str,
+    *,
+    double: bool,
+) -> tuple[bool, str]:
+    """Append folded printf text. False leaves the substitution in place."""
+    attach = True
+    if suffix:
+        if double:
+            attach = _double_quoted_suffix_fits(value, end)
+        elif _substitution_word_continues(value, end):
+            attach = False
+    if not attach:
+        return False, pending
+    parts.append(_quote_expansion(output, double))
+    if suffix and double:
+        pending += suffix
+    elif suffix:
+        parts.append(suffix)
+    return True, pending
+
+
 def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
     """Replace a static ``$(printf ...)`` with the text printf would write."""
     parts: list[str] = []
@@ -1177,24 +1426,41 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
                 )
                 if folded is not None:
                     output, suffix = folded
-                    attach = True
-                    if suffix:
-                        if double:
-                            attach = _double_quoted_suffix_fits(value, end)
-                        elif _substitution_word_continues(value, end):
-                            attach = False
-                    if attach:
-                        parts.append(_quote_expansion(output, double))
-                        if suffix and double:
-                            pending += suffix
-                        elif suffix:
-                            parts.append(suffix)
-                    else:
+                    spliced, pending = _splice_printf(
+                        parts, pending, value, end, output, suffix, double=double
+                    )
+                    if not spliced:
                         parts.append("$(" + body + ")")
                 else:
                     parts.append("$(" + body + ")")
                 index = end
                 continue
+        if char == "`" and (backticks := _BACKTICK_BODY.match(value, index)):
+            # A non-printf backtick stays byte-for-byte. Only a static printf
+            # is replaced, the same way ``$(printf ...)`` is.
+            original = value[index : backticks.end()]
+            inner = _expand_printf_subs(
+                _unescape_backtick(backticks.group(1)),
+                allow_absolute=allow_absolute,
+            )
+            folded = _fold_printf_substitution(inner, allow_absolute=allow_absolute)
+            if folded is not None:
+                output, suffix = folded
+                spliced, pending = _splice_printf(
+                    parts,
+                    pending,
+                    value,
+                    backticks.end(),
+                    output,
+                    suffix,
+                    double=double,
+                )
+                if not spliced:
+                    parts.append(original)
+            else:
+                parts.append(original)
+            index = backticks.end()
+            continue
         parts.append(char)
         index += 1
     return "".join(parts)
@@ -1265,13 +1531,133 @@ def _textual_expansions(value: str) -> str:
     """Expansions bash performs before the program sees the word."""
     return _expand_braces_and_classes(
         _expand_printf_subs(
-            _expand_ansi_c(_fold_windows_paths(value), skip_literal_heredocs=True)
+            _expand_ansi_c(
+                _strip_heredoc_bodies(_fold_windows_paths(value)),
+                skip_literal_heredocs=True,
+            )
         )
     )
 
 
+def _expand_default(
+    name: str, word: str, known: _Assignments, *, colon: bool
+) -> str:
+    """Value of ``${name:-word}`` or ``${name-word}``.
+
+    A name absent from the assignment table is unset. An empty string is null:
+    the colon form uses the word, and the plain form keeps the empty string.
+    """
+    if name in known:
+        binding = known[name]
+        if binding:
+            return binding
+        if binding == "" and not colon:
+            return ""
+    return _expand_names(word, known)
+
+
+def _expand_slice(
+    name: str, offset: int, length_text: str | None, known: _Assignments
+) -> str | None:
+    """Value of ``${name:offset}`` or ``${name:offset:length}``.
+
+    A negative length is left untouched. A name that is unset or absent
+    expands to empty, which is what bash prints for ``${unset:offset}``.
+    """
+    if length_text is not None and int(length_text) < 0:
+        return None
+    length = None if length_text is None else int(length_text)
+    value = known.get(name) or ""
+    if offset < 0:
+        offset += len(value)
+    if offset < 0:
+        offset = 0
+    if length is None:
+        return value[offset:]
+    return value[offset : offset + length]
+
+
+def _expand_braced(inner: str, known: _Assignments) -> str | None:
+    """Expand ``:-`` / ``-`` defaults and ``:offset`` slices. Other ops stay."""
+    name_match = _VARIABLE_NAME.match(inner)
+    if name_match is None:
+        return None
+    name = name_match.group(0)
+    rest = inner[name_match.end() :]
+    if not rest:
+        return None
+    if rest[0] in "-+":
+        if rest[0] != "-":
+            return None
+        return _expand_default(name, rest[1:], known, colon=False)
+    if rest.startswith((":+", ":=", ":?")):
+        return None
+    if rest.startswith(":-"):
+        return _expand_default(name, rest[2:], known, colon=True)
+    if not rest.startswith(":"):
+        return None
+    spec = rest[1:].replace(" ", "")
+    match = re.fullmatch(r"([+-]?\d+)(?::([+-]?\d+))?", spec)
+    if match is None:
+        return None
+    return _expand_slice(name, int(match.group(1)), match.group(2), known)
+
+
+def _expand_parameter_operators(value: str, known: _Assignments) -> str:
+    """Replace ``${name:-word}`` and ``${name:offset}`` outside single quotes."""
+    if "${" not in value:
+        return value
+    parts: list[str] = []
+    index = 0
+    length = len(value)
+    single = False
+    double = False
+    while index < length:
+        char = value[index]
+        if single:
+            parts.append(char)
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if char == "\\" and not double and index + 1 < length:
+            parts.append(value[index : index + 2])
+            index += 2
+            continue
+        if char == "'" and not double:
+            single = True
+            parts.append(char)
+            index += 1
+            continue
+        if char == '"':
+            double = not double
+            parts.append(char)
+            index += 1
+            continue
+        if value.startswith("${", index):
+            end = _parameter_end(value, index + 2, '"' if double else "")
+            if end is not None:
+                expanded = _expand_braced(value[index + 2 : end - 1], known)
+                if expanded is not None:
+                    parts.append(expanded)
+                    index = end
+                    continue
+        parts.append(char)
+        index += 1
+    return "".join(parts)
+
+
+# group_braces hides { and } inside quotes so a group delimiter stays a token.
+# That also hides the braces of "${name}" after "$name" was braced, which would
+# stop the name from expanding. Put the braces back before the lookup.
+_QUOTED_BRACE = re.compile(r"\0literal_*quoted([{}])\0")
+
+
 def _expand_names(value: str, known: _Assignments) -> str:
-    if "$" not in value or not known:
+    if "$" not in value:
+        return value
+    value = _expand_parameter_operators(_QUOTED_BRACE.sub(r"\1", value), known)
+    if not known or "$" not in value:
         return value
 
     def replace(match: re.Match[str]) -> str:
@@ -1319,6 +1705,93 @@ def _parameter_end(text: str, index: int, quote: str) -> int | None:
     return None
 
 
+def _name_continuation(char: str) -> bool:
+    return char.isascii() and (char.isalnum() or char == "_")
+
+
+def _concat_extends_name(text: str, index: int, *, double: bool) -> bool:
+    """True when quote removal glues another name character onto ``$NAME``."""
+    length = len(text)
+    single = False
+    while index < length:
+        char = text[index]
+        if single:
+            if char == "'":
+                single = False
+                index += 1
+                continue
+            return _name_continuation(char)
+        if char == "\\" and not double and index + 1 < length:
+            return _name_continuation(text[index + 1])
+        if char == "'" and not double:
+            single = True
+            index += 1
+            continue
+        if char == '"':
+            double = not double
+            index += 1
+            continue
+        return _name_continuation(char)
+    return False
+
+
+def _guard_parameter_names(text: str) -> str:
+    """Brace ``$NAME`` when the next quoted piece would extend the name.
+
+    Bash ends an unbraced name at a quote, then concatenates the next piece:
+    ``"$F"fig`` is ``${F}fig``. Quote removal before that split makes the
+    lexer see ``$Ffig`` and the read disappears.
+    """
+    parts: list[str] = []
+    index = 0
+    length = len(text)
+    single = False
+    double = False
+    while index < length:
+        char = text[index]
+        if single:
+            parts.append(char)
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length and (
+            not double or text[index + 1] in "\"\\$`"
+        ):
+            parts.append(text[index : index + 2])
+            index += 2
+            continue
+        if char == "'" and not double:
+            single = True
+            parts.append(char)
+            index += 1
+            continue
+        if char == '"':
+            double = not double
+            parts.append(char)
+            index += 1
+            continue
+        if text.startswith("${", index):
+            end = _parameter_end(text, index + 2, '"' if double else "")
+            if end is not None:
+                parts.append(text[index:end])
+                index = end
+                continue
+        if (
+            char == "$"
+            and index + 1 < length
+            and text[index + 1] not in "{('\"`"
+            and (name := _VARIABLE_NAME.match(text, index + 1))
+            and _concat_extends_name(text, name.end(), double=double)
+        ):
+            parts.append("${" + name.group(0) + "}")
+            index = name.end()
+            continue
+        parts.append(char)
+        index += 1
+    return "".join(parts)
+
+
 def _protect_shell_literals(
     text: str,
     *,
@@ -1332,6 +1805,8 @@ def _protect_shell_literals(
 
     Optionally record shell list operators and group opens in the original text.
     """
+    if parameter_quote is None:
+        text = _guard_parameter_names(text)
     marker = "\0literal"
     while marker in text:
         marker += "_"
@@ -1752,7 +2227,10 @@ def _absorb_words(
 
 
 def _replace_names(value: str, assignments: _Assignments) -> str:
-    if not assignments:
+    if "$" not in value:
+        return value
+    value = _expand_parameter_operators(value, assignments)
+    if not assignments or "$" not in value:
         return value
     parts: list[str] = []
     index = 0
