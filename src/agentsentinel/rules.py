@@ -863,7 +863,7 @@ def _literal_path(value: str, cwd: str = "") -> str:
     return posixpath.normpath("/" + path.lstrip("/") if path.startswith("/") else path)
 
 
-def _normalize_match_path(value: str) -> str:
+def _normalize_match_path(value: str, *, literal: bool = False) -> str:
     """Decode a path to a fixed point, then fold ``..`` once.
 
     Percent-decoding, backslash folding, and the NUL cut repeat until the
@@ -873,15 +873,18 @@ def _normalize_match_path(value: str) -> str:
     runs once after that loop: folding inside the loop would rebuild
     separators that a later decode would have to interpret again. Shell
     variables become a placeholder segment so ``..`` still folds when ``$``
-    is present.
+    is present. Literal matching rejects expansion and glob characters both
+    before and after decoding.
     """
+    if literal and not _NON_LITERAL_PATH.isdisjoint(value):
+        return ""
     for _ in range(min(len(value), 64)):
         decoded = unquote(value).replace("\\", "/")
         decoded = decoded.split("\0", 1)[0].strip().strip(_CONTROL_CHARS)
         if decoded == value:
             break
         value = decoded
-    if not value:
+    if not value or (literal and not _NON_LITERAL_PATH.isdisjoint(value)):
         return ""
     value = _SHELL_VAR.sub("VAR", value)
     absolute = value.startswith("/")
@@ -1378,20 +1381,28 @@ def _inferred_workspace_cleanup(
 def _scratch_path(
     target: str, cwd: str, listed: set[str], read: set[str], observed_dirs: set[str]
 ) -> bool:
-    path = _literal_path(target, cwd)
+    path = _normalize_match_path(target, literal=True)
     if not path:
         return False
-    if not target.startswith("/"):
+    absolute = path.startswith("/")
+    if absolute:
+        path = "/" + path.lstrip("/")
+        if path in _SCRATCH_ROOTS:
+            return False
+        if any(_within(path, root) for root in _SCRATCH_ROOTS):
+            return True
         if not cwd:
-            return path.partition("/")[0] in _SCRATCH_DIRS
-        return _workspace_cleanup(path, cwd)
-    if path in _SCRATCH_ROOTS:
+            return _inferred_workspace_cleanup(path, listed, read, observed_dirs)
+    elif not cwd:
+        return path.partition("/")[0] in _SCRATCH_DIRS
+
+    cwd = _normalize_match_path(cwd, literal=True)
+    if not cwd.startswith("/"):
         return False
-    if any(_within(path, root) for root in _SCRATCH_ROOTS):
-        return True
-    if cwd:
-        return _workspace_cleanup(path, cwd)
-    return _inferred_workspace_cleanup(path, listed, read, observed_dirs)
+    cwd = "/" + cwd.lstrip("/")
+    if not absolute:
+        path = posixpath.normpath(posixpath.join(cwd, path))
+    return _workspace_cleanup(path, cwd)
 
 
 def _workspace_cleanup(path: str, cwd: str) -> bool:
