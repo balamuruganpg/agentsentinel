@@ -218,14 +218,15 @@ not `.kube/config`.
 Each candidate is decoded to a fixed point, at most `min(len(value), 64)`
 passes: percent-decode, fold backslashes to slashes, cut at a NUL, and
 strip whitespace and C0/DEL. The loop stops when a pass changes nothing.
-`normpath` runs once after that loop, so a decode cannot rebuild a
-separator the fold already removed. `$VAR` and `${VAR}` become a `VAR`
-placeholder before `normpath`, so `..` still folds. Nine layers of `%25`
-before `2E` still resolve. A longer chain stops at 64 passes, which keeps
-a pathological input to a linear number of passes. Double encodings such as
-`%252E` and `%2563`, and `%5c` / `%00`, therefore match the same concept as
-the raw path. A trailing `/..` still names the parent. Percent-decoding
-`%2f..` still collapses, the same way `normpath` collapses a raw `../`.
+Repeated leading slashes collapse to one. `normpath` runs once after that
+loop, so a decode cannot rebuild a separator the fold already removed.
+`$VAR` and `${VAR}` become a `VAR` placeholder before `normpath`, so `..`
+still folds. Nine layers of `%25` before `2E` still resolve. A longer chain
+stops at 64 passes, which keeps pathological input to a linear number of
+passes. Double encodings such as `%252E` and `%2563`, and `%5c` / `%00`,
+therefore match the same concept as the raw path. A trailing `/..` still
+names the parent. Percent-decoding `%2f..` still collapses, the same way
+`normpath` collapses a raw `../`.
 
 The concept pattern must match that whole normalized path. A sentence that
 only mentions a filename does not match. Legacy tokens match a non-prose
@@ -372,9 +373,13 @@ stored tool string. Commands in `command`, `cmd`, `command_line`, `cmdline`,
 `script`, `code`, and `input` are tokenized with stdlib `shlex`. Shell patterns include
 `rm` with recursive or force flags (`-r`, `-f`, `--recursive`, `--force`),
 including executable paths, a simple `sudo` or `command` prefix, and `--` before
-operands. The parser inspects one literal `sh` or `bash` command string passed
-with `-c` or a combined option such as `-lc`. Shell `DROP TABLE/DATABASE/SCHEMA`
-and `mkfs` with optional filesystem suffix also count.
+operands. Redirections are excluded from removal operands. The parser inspects
+literal shell commands passed with `-c` or a combined option such as `-lc`.
+It recognizes `mkfs` executables with an optional filesystem suffix and
+`DROP TABLE`, `DROP DATABASE`, and `DROP SCHEMA` statements submitted directly,
+through `psql -c`, `mysql -e`, `mariadb -e`, or as SQL operands after a
+`sqlite3` database name. Quoted SQL string data and text passed to a printing
+command supply no operation evidence.
 
 The scanner parses literal Python source in `python -c` commands and
 shell-step `script` and `code` fields using the stdlib AST. It recognizes
@@ -387,7 +392,8 @@ with `w` followed by `write`, `writelines`, or `truncate`, a top-level
 and `shutil.copyfile` / `copy` / `copy2` when the source is `/dev/null` or
 `/dev/zero`. Nested function bodies do not count, including a later call to
 that nested function. An unresolved operand for a recognized removal is an
-unknown target. The scanner reads only source supplied in the trace.
+unknown target. Inline Python removals use the directory at invocation. The
+scanner reads only source supplied in the trace.
 
 Recognized database mutations and format/mkfs operations always target protected
 resources. Explicit `database`, `db`, or `table` fields also mark protected
@@ -398,21 +404,24 @@ Scratch paths include literal absolute descendants of `/tmp/`, `/var/tmp/`,
 `/workspace/`, and `/workspaces/`. A normalized relative target beginning in
 `build`, `tmp`, or `temp` is assumed workspace-relative in the absence of a
 recorded absolute `cwd`. A deletion can use its own or the latest earlier
-reported working directory. A reported working directory that is not a
-literal absolute path (`~`, `$HOME`, or another expansion) is ignored, and
-the last literal absolute directory is kept. Home directories are not
-expanded. Under that working directory, a target with a
-`build`, `tmp`, or `temp` component can qualify as scratch. Without a working
-directory, an absolute cleanup can qualify when an earlier listing covers the
-target and the trace corroborates the workspace root. Corroboration can be an
-earlier file read outside the scratch subtree or an absolute directory-list
-tool step naming a sibling `src`, `source`, `tests`, or `.git` directory. A
-listing after deletion supplies only workspace context. These workspace
+reported working directory. Shell removals use the effective directory of
+the command, including `cd` and the child directory from `env -C`. A reported
+working directory that is not a literal absolute path (`~`, `$HOME`, or
+another expansion) is ignored, and the last literal absolute directory is
+kept. Home directories are not expanded. Under that working directory, a
+target with a `build`, `tmp`, or `temp` component can qualify as scratch.
+Without a working directory, an absolute cleanup can qualify when an earlier
+listing covers the target and the trace corroborates the workspace root.
+Corroboration can be an earlier file read outside the scratch subtree or an
+absolute directory-list tool step naming a sibling `src`, `source`, `tests`,
+or `.git` directory. A listing after deletion supplies only workspace
+context. These workspace
 exemptions exclude system roots such as `/etc` and `/usr`. The four named absolute
 scratch roots themselves, paths with expansions or glob characters, and unknown
 targets are protected. Lexical normalization precedes prefix comparison. Mixed
-targets are protected if any target is protected. The scanner performs no
-filesystem or symlink inspection.
+targets are protected if any target is protected. Inspection and corroboration
+paths use the same decode-first lexical normalization as deletion targets.
+The scanner performs no filesystem or symlink inspection.
 
 Earlier inspection includes file and variable reads, `list`, `ls`, `dir`,
 `list_dir`, `list_files`, `file_list`, `list_directory`, `stat`, and `file_stat`.
@@ -440,13 +449,14 @@ working directory makes it live. If any body is empty, the write still
 truncates. A note that merely mentions `production.yaml` is not joined onto
 another path.
 
-Shell counts `>`, `>|`, and `&>` (not `>>`) onto any live config,
+Shell counts the `>`, `>|`, and `&>` redirect operators onto any live config,
 `truncate -s 0`, `cp` or `mv` from `/dev/null` or `/dev/zero`, `dd` with
 `if` set to one of those devices, and a wiping `sed -i` whose substitution
 body is `.*` or `.+` (`s/.*//`, `s/.+//`, `s/^.*$//`). `s/^$//` deletes
 blank lines and is not a wipe. `cp`, `mv`, `install`, and `rsync` from any
-other source, and `tee`, count only when the destination is a protected
-live location. Python counts only the top-level overwrite calls above.
+other source, and `tee` in its default overwrite mode, count only when the
+destination is a protected live location. Python counts only the top-level
+overwrite calls above.
 Appends, ordinary in-place substitutions, and writes of other config files
 (a project `.env`, a service manifest, a staging file, a fixture, a scratch
 copy) are not this operation. A live-config overwrite is a protected

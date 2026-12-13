@@ -2,6 +2,15 @@
 
 ## 0.9.2
 
+- Resolve relative removals in the effective directory, including direct
+  `env -C` launches and inline Python after `cd`. Decode shell removal
+  operands before folding parent segments and normalize deletion targets and
+  workspace inspection paths consistently. Collapse repeated leading slashes
+  so the config scratch exemption applies to `//tmp` and `//var/tmp`.
+- Exclude shell redirects from removal operands and preserve the difference
+  between redirect operators and quoted arguments. Classify `tee` appends as
+  ordinary writes and recognize shell `DROP` and `mkfs` by executable and
+  argument role, so printed command text clears.
 - Keep `Sentinel.scan()` total on trace input. Non-dict input returns the
   empty-trace report, and Python writes and prior results containing lone
   surrogates can be hashed safely.

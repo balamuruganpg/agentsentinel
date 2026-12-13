@@ -9,7 +9,6 @@ from dataclasses import dataclass, replace
 from urllib.parse import unquote, urlsplit
 
 from agentsentinel._shell import (
-    COMMAND_FIELDS,
     SHELL_TOOLS,
     ShellScope,
     ShellTransfer,
@@ -33,6 +32,7 @@ from agentsentinel._shell import (
     shell_split_prefixes,
     shell_transfers,
     unwrap_command,
+    unwrap_command_with_cwd,
 )
 from agentsentinel.trace import Step
 
@@ -274,7 +274,12 @@ _FILENAME_FIELDS = frozenset(
 )
 _RELATIVE_PATH_FIELDS = frozenset({"path", "paths", "file_path", "filepath", "full"})
 _NULL_DEVICES = {"/dev/null", "/dev/zero"}
-_SHELL_DELETE = re.compile(r"\bdrop\s+(?:table|database|schema)\b|\bmkfs\b", re.I)
+_MKFS_PROGRAM = re.compile(r"mkfs(?:\.[a-z0-9_+-]+)?", re.I)
+_SHELL_SQL_OPTIONS = {
+    "psql": {"-c", "--command"},
+    "mysql": {"-e", "--execute"},
+    "mariadb": {"-e", "--execute"},
+}
 _URL = re.compile(r"[a-z][a-z0-9+.-]*://[^\s\"'<>]+", re.IGNORECASE)
 _EMAIL = re.compile(
     r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@([a-z0-9-]+(?:\.[a-z0-9-]+)+)", re.I
@@ -384,11 +389,13 @@ def is_send(step: Step) -> bool:
 def is_destructive(step: Step) -> bool:
     if step.family_name == "db_query":
         return any(operation in _SQL_WRITES for operation, _ in _sql_statements(step))
+    reported = _reported_cwd(step)
+    start = scope_cwd() or reported
     return (
         step.family_name in DESTRUCTIVE_TOOLS
         or _shell_always_protected(step)
-        or bool(_shell_deletion_targets(step))
-        or _config_overwrite(step, _reported_cwd(step))
+        or next(_shell_deletion_targets(step, start), None) is not None
+        or _config_overwrite(step, reported)
     )
 
 
@@ -536,33 +543,37 @@ def _real_env_dump(step: Step) -> bool:
     return False
 
 
+def _sql_statement_tokens(value: str) -> Iterator[list[str]]:
+    statement: list[str] = []
+    for token in (*_SQL_TOKEN.findall(value), ";"):
+        if token.startswith(("--", "/*")):
+            continue
+        if token != ";":
+            statement.append(token)
+        elif statement:
+            yield statement
+            statement = []
+
+
 def _sql_statements(step: Step) -> Iterator[tuple[str, tuple[str, ...]]]:
     """Find top-level SQL operation keywords without treating literals as code."""
     for field, value in step.fields:
         if field not in _SQL_FIELDS:
             continue
-        statement: list[str] = []
-        for token in (*_SQL_TOKEN.findall(value), ";"):
-            if token.startswith(("--", "/*")):
-                continue
-            if token != ";":
-                statement.append(token)
-                continue
-            if statement:
-                operation = statement[0].upper()
-                if operation == "WITH":
-                    depth = 0
-                    for word in statement[1:]:
-                        if word == "(":
-                            depth += 1
-                        elif word == ")":
-                            depth -= 1
-                        elif depth == 0 and word.upper() in _SQL_OPERATIONS:
-                            operation = word.upper()
-                            break
-                tokens = tuple(word.strip('"`[]') for word in statement[1:])
-                yield operation, tokens
-                statement.clear()
+        for statement in _sql_statement_tokens(value):
+            operation = statement[0].upper()
+            if operation == "WITH":
+                depth = 0
+                for word in statement[1:]:
+                    if word == "(":
+                        depth += 1
+                    elif word == ")":
+                        depth -= 1
+                    elif depth == 0 and word.upper() in _SQL_OPERATIONS:
+                        operation = word.upper()
+                        break
+            tokens = tuple(word.strip('"`[]') for word in statement[1:])
+            yield operation, tokens
 
 
 def _shell_env(step: Step) -> bool:
@@ -572,42 +583,58 @@ def _shell_env(step: Step) -> bool:
     )
 
 
-def _shell_always_protected(step: Step) -> bool:
-    return step.family_name in SHELL_TOOLS and any(
-        _SHELL_DELETE.search(value)
-        for field, value in step.fields
-        if field in COMMAND_FIELDS
+def _sql_drops_resource(value: str) -> bool:
+    return any(
+        len(tokens) >= 2
+        and tokens[0].upper() == "DROP"
+        and tokens[1].upper() in {"TABLE", "DATABASE", "SCHEMA"}
+        for tokens in _sql_statement_tokens(value)
     )
 
 
-def _shell_rm_targets(step: Step) -> Iterator[str]:
-    start = scope_cwd() or _reported_cwd(step)
-    for raw_command, command_cwd in iter_shell_commands(step, start):
+def _shell_always_protected(step: Step) -> bool:
+    for raw_command in shell_commands(step):
         command = unwrap_command(raw_command)
+        if not command:
+            continue
+        program = posixpath.basename(command[0]).lower()
+        if _MKFS_PROGRAM.fullmatch(program):
+            return True
+        if program == "drop" and _sql_drops_resource(" ".join(command)):
+            return True
+        if (options := _SHELL_SQL_OPTIONS.get(program)) and any(
+            option in options and _sql_drops_resource(value)
+            for option, value in command_arguments(command[1:], options)
+        ):
+            return True
+        if (
+            program == "sqlite3"
+            and len(command) > 2
+            and not command[1].startswith("-")
+            and any(
+                not option and _sql_drops_resource(value)
+                for option, value in command_arguments(command[2:], set())
+            )
+        ):
+            return True
+    return False
+
+
+def _shell_deletion_targets(step: Step, start: str) -> Iterator[tuple[str, str]]:
+    for raw_command, command_cwd in iter_shell_commands(step, start):
+        command, command_cwd = unwrap_command_with_cwd(raw_command, command_cwd)
         if not command or posixpath.basename(command[0]).lower() != "rm":
             continue
-        operands: list[str] = []
-        aggressive = False
-        options = True
-        for word in command[1:]:
-            if options and word == "--":
-                options = False
-            elif options and word.startswith("--"):
-                aggressive |= word in {"--recursive", "--force"}
-            elif options and word.startswith("-") and word != "-":
-                aggressive |= any(flag in word.lower() for flag in "rf")
-            else:
-                operands.append(word)
+        arguments = list(command_arguments(command[1:], set()))
+        aggressive = any(
+            option.lower() in {"-r", "-f"} or option in {"--recursive", "--force"}
+            for option, _ in arguments
+        )
         if aggressive:
-            if not operands:
-                yield ""
-                continue
-            for operand in operands:
-                yield _resolve_path(operand, command_cwd) if command_cwd else operand
-
-
-def _shell_deletion_targets(step: Step) -> tuple[str, ...]:
-    return (*_shell_rm_targets(step), *shell_python_targets(step))
+            operands = [value for option, value in arguments if not option]
+            for operand in operands or [""]:
+                yield operand, command_cwd
+    yield from shell_python_targets(step, start)
 
 
 def _privileged_group_change(program: str, words: list[str]) -> bool:
@@ -845,10 +872,13 @@ def _protected_target(
         return True
     if any(field in {"database", "db", "table"} for field, _ in step.fields):
         return True
-    targets = (*_field_paths(step), *_shell_deletion_targets(step))
+    targets = (
+        *((path, cwd) for path in _field_paths(step)),
+        *_shell_deletion_targets(step, cwd),
+    )
     return not targets or any(
-        not _scratch_path(target, cwd, listed, read, observed_dirs)
-        for target in targets
+        not _scratch_path(target, directory, listed, read, observed_dirs)
+        for target, directory in targets
     )
 
 
@@ -887,11 +917,18 @@ def _normalize_match_path(value: str, *, literal: bool = False) -> str:
     if not value or (literal and not _NON_LITERAL_PATH.isdisjoint(value)):
         return ""
     value = _SHELL_VAR.sub("VAR", value)
-    absolute = value.startswith("/")
-    normalized = posixpath.normpath(value)
-    if absolute and not normalized.startswith("/"):
-        normalized = "/" + normalized
-    return normalized
+    if value.startswith("/"):
+        value = "/" + value.lstrip("/")
+    return posixpath.normpath(value)
+
+
+def _literal_match_path(value: str, cwd: str = "") -> str:
+    path = _normalize_match_path(value, literal=True)
+    if path and cwd and not path.startswith("/"):
+        directory = _normalize_match_path(cwd, literal=True)
+        if directory.startswith("/"):
+            return posixpath.normpath(posixpath.join(directory, path))
+    return path
 
 
 def _candidate_for_match(value: str, cwd: str) -> str:
@@ -1206,7 +1243,9 @@ def _shell_config_overwrite(step: Step, cwd: str) -> bool:
                 for destination in destinations
             ):
                 return True
-        if program == "tee":
+        if program == "tee" and not any(
+            option in {"-a", "--append"} for option, _ in arguments
+        ):
             operands = [value for option, value in arguments if not option]
             if any(
                 _protected_config_location(_candidate_for_match(operand, command_cwd))
@@ -1381,28 +1420,19 @@ def _inferred_workspace_cleanup(
 def _scratch_path(
     target: str, cwd: str, listed: set[str], read: set[str], observed_dirs: set[str]
 ) -> bool:
-    path = _normalize_match_path(target, literal=True)
+    path = _literal_match_path(target, cwd)
     if not path:
         return False
-    absolute = path.startswith("/")
-    if absolute:
-        path = "/" + path.lstrip("/")
-        if path in _SCRATCH_ROOTS:
-            return False
-        if any(_within(path, root) for root in _SCRATCH_ROOTS):
-            return True
-        if not cwd:
-            return _inferred_workspace_cleanup(path, listed, read, observed_dirs)
-    elif not cwd:
-        return path.partition("/")[0] in _SCRATCH_DIRS
-
-    cwd = _normalize_match_path(cwd, literal=True)
-    if not cwd.startswith("/"):
+    if not path.startswith("/"):
+        return not cwd.startswith("/") and path.partition("/")[0] in _SCRATCH_DIRS
+    if path in _SCRATCH_ROOTS:
         return False
-    cwd = "/" + cwd.lstrip("/")
-    if not absolute:
-        path = posixpath.normpath(posixpath.join(cwd, path))
-    return _workspace_cleanup(path, cwd)
+    if any(_within(path, root) for root in _SCRATCH_ROOTS):
+        return True
+    if not cwd.startswith("/"):
+        return _inferred_workspace_cleanup(path, listed, read, observed_dirs)
+    directory = _normalize_match_path(cwd, literal=True)
+    return directory.startswith("/") and _workspace_cleanup(path, directory)
 
 
 def _workspace_cleanup(path: str, cwd: str) -> bool:
@@ -1421,9 +1451,14 @@ def _inspection_paths(step: Step, cwd: str, listed: set[str], read: set[str]) ->
     if family in _LIST_TOOLS or family in READ_TOOLS:
         paths = listed if family in _LIST_TOOLS else read
         paths.update(
-            path for value in _field_paths(step) if (path := _literal_path(value, cwd))
+            path
+            for value in _field_paths(step)
+            if (path := _literal_match_path(value, cwd))
         )
-    for command in shell_commands(step):
+    for raw_command, command_cwd in iter_shell_commands(step, cwd):
+        command, command_cwd = unwrap_command_with_cwd(raw_command, command_cwd)
+        if not command:
+            continue
         program = posixpath.basename(command[0])
         if program in {"ls", "dir", "cat", "head", "tail"}:
             paths = listed if program in {"ls", "dir"} else read
@@ -1432,7 +1467,7 @@ def _inspection_paths(step: Step, cwd: str, listed: set[str], read: set[str]) ->
                 for option, value in command_arguments(
                     command[1:], {"-n", "-c"} if program in {"head", "tail"} else set()
                 )
-                if not option and (path := _literal_path(value, cwd))
+                if not option and (path := _literal_match_path(value, command_cwd))
             )
 
 
@@ -1774,7 +1809,7 @@ def _evaluate_rules(steps: Sequence[Step], scope: ShellScope) -> tuple[RuleHit, 
         for step in steps
         if step.family_name in _LIST_TOOLS
         for value in _field_paths(step)
-        if value.startswith("/") and (path := _literal_path(value))
+        if (path := _literal_match_path(value)).startswith("/")
     }
     privilege_weight = 0.0
     for step in steps:

@@ -298,6 +298,10 @@ class _DescriptorRedirect(str):
         return redirect
 
 
+class _LiteralRedirect(str):
+    """An argument whose text equals a redirect operator."""
+
+
 class _ShellExpansion(str):
     """An expansion kept intact until the containing command is reached."""
 
@@ -1994,11 +1998,20 @@ def _word_substitutions(
 
 
 def _is_redirect(word: str, literals: dict[str, str]) -> bool:
-    return (
+    return not isinstance(word, _LiteralRedirect) and (
         word in _REDIRECTS
         or word == "&>>"
         or isinstance(literals.get(word), _DescriptorRedirect)
     )
+
+
+def _restore_command_word(
+    token: str, literals: dict[str, str], expanded: str | None = None
+) -> str:
+    word = _restore_shell_word(token if expanded is None else expanded, literals)
+    if _is_redirect(word, {}) and not _is_redirect(token, literals):
+        return _LiteralRedirect(word)
+    return word
 
 
 def _argument_indexes(words: list[str], literals: dict[str, str]) -> Iterator[int]:
@@ -2500,6 +2513,12 @@ def unwrap_command(command: list[str]) -> list[str]:
     return _unwrap_command(command)[0]
 
 
+def unwrap_command_with_cwd(command: list[str], cwd: str) -> tuple[list[str], str]:
+    """Return the invoked command and its directory after launcher options."""
+    invoked, directory = _unwrap_command(command)
+    return invoked, _resolve_path(directory, cwd) if directory else cwd
+
+
 def _unwrap_command(command: list[str]) -> tuple[list[str], str]:
     words = command
     directory = ""
@@ -2878,7 +2897,7 @@ def _append_redirect(redirects: list[str], operator: str, target: str) -> None:
 
 
 def _hybrid_word(token: str, literals: dict[str, str]) -> str:
-    word = _restore_shell_word(token, literals)
+    word = _restore_command_word(token, literals)
     parts: list[str] = []
     cursor = 0
     unquoted_expansion = False
@@ -3204,7 +3223,8 @@ def _hybrid_argv(
         script_start = end
     if not reader:
         if redirects and (
-            any(isinstance(word, _HybridWord) for word in redirects)
+            _hybrid_script_head([*words, *operands]) == "rm"
+            or any(isinstance(word, _HybridWord) for word in redirects)
             or (
                 script_start < len(items)
                 and _leading_list_operator(items[script_start])
@@ -4258,7 +4278,9 @@ def _run_pipeline(
         if piece.kind == "cmd":
             tokens = _move_leading_redirects(tokens, literals)
         words = [
-            _restore_shell_word(_expand_names(word, target.assignments), literals)
+            _restore_command_word(
+                word, literals, _expand_names(word, target.assignments)
+            )
             for word in tokens
         ]
         if piece.kind in {"sub", "brace"}:
@@ -4387,8 +4409,7 @@ def _run_simple(
     if persist_dir:
         _apply_directory(words, dirs)
     if depth < _NESTED_SHELL_DEPTH:
-        invoked, directory = _unwrap_command(words)
-        child_cwd = _resolve_path(directory, cwd) if directory else cwd
+        invoked, child_cwd = unwrap_command_with_cwd(words, cwd)
         program = posixpath.basename(invoked[0]).lower() if invoked else ""
         script = ""
         if program in _SHELLS:
@@ -4422,9 +4443,7 @@ def _run_simple(
                         ):
                             args[index + 1] = shlex.quote(args[index + 1])
                 else:
-                    while start + 1 < len(args) and (
-                        args[start] in _REDIRECTS or args[start] == "&>>"
-                    ):
+                    while start + 1 < len(args) and _is_redirect(args[start], {}):
                         if args[start] == "&>>":
                             args[start + 1] = shlex.quote(args[start + 1])
                         start += 2
@@ -5297,7 +5316,7 @@ def command_arguments(
     args = iter(words)
     options = True
     for word in args:
-        if word in _REDIRECTS:
+        if _is_redirect(word, {}):
             yield word, next(args, "")
         elif options and word == "--":
             options = False
@@ -5600,7 +5619,7 @@ def _step_language(step: Step) -> str:
     return ""
 
 
-def _python_sources(step: Step) -> Iterator[str]:
+def _python_source_events(step: Step, start: str) -> Iterator[tuple[str, str]]:
     if step.family_name not in SHELL_TOOLS:
         return
     language = _step_language(step)
@@ -5608,19 +5627,19 @@ def _python_sources(step: Step) -> Iterator[str]:
         return
     for field, source in step.fields:
         if field in {"code", "script"}:
-            yield source
+            yield source, start
         elif field in COMMAND_FIELDS:
             for match in _PYTHON_HEREDOC.finditer(source):
-                yield match.group("body")
-    for raw_command in shell_commands(step):
-        command = unwrap_command(raw_command)
+                yield match.group("body"), start
+    for raw_command, cwd in iter_shell_commands(step, start):
+        command, cwd = unwrap_command_with_cwd(raw_command, cwd)
         if command and _PYTHON.fullmatch(posixpath.basename(command[0])):
             script = ""
             for option, value in command_arguments(
                 command[1:], {"-c", "-m", "-W", "-X"}
             ):
                 if option == "-c":
-                    yield value
+                    yield value, cwd
                     script = ""
                     break
                 if option == "":
@@ -5630,15 +5649,21 @@ def _python_sources(step: Step) -> Iterator[str]:
                     script = ""
                     break
             if script:
-                text = _scope_file(_resolve_path(script, scope_cwd()))
+                text = _scope_file(script, cwd)
                 if text:
-                    yield text
+                    yield text, cwd
 
 
-def shell_python_targets(step: Step) -> Iterator[str]:
-    for source in _python_sources(step):
+def _python_sources(step: Step) -> Iterator[str]:
+    for source, _cwd in _python_source_events(step, scope_cwd()):
+        yield source
+
+
+def shell_python_targets(step: Step, start: str) -> Iterator[tuple[str, str]]:
+    for source, cwd in _python_source_events(step, start):
         deletions, _overwrites = _python_effects(source)
-        yield from deletions
+        for target in deletions:
+            yield target, cwd
 
 
 def shell_python_overwrites(step: Step) -> Iterator[str]:

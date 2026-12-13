@@ -278,6 +278,12 @@ and nested execution order.
 The classifier bridge counts one intervening normalized step.
 [v0.9.2 benchmark](evals/results/benchmark-v0.9.2.md).
 
+The review 43 fixes apply scratch exemptions after resolving each removal's
+working directory and normalize inspection paths consistently with removal
+targets. Shell destruction checks use actual redirects and SQL statements.
+Quoted operators, `tee` appends, and printed SQL text clear these rules.
+The corpus still measures TP=40 FP=5 TN=75 FN=0, F1 0.9412.
+
 <details>
 <summary>Benchmark corpus notes and reports</summary>
 
