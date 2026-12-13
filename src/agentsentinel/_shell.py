@@ -20,6 +20,7 @@ from agentsentinel.trace import SHELL_TOOLS as SHELL_TOOLS
 _SEPARATORS = ";&|()\n"
 _SHELL_PUNCTUATION = _SEPARATORS + "<>"
 _SHELL_COMMAND_OPTION = re.compile(r"-[a-z]*c[a-z]*")
+_SHELL_OPTION_END = frozenset({"-", "--"})
 _PYTHON = re.compile(r"(?:python(?:3(?:\.\d+)?)?|pypy(?:3(?:\.\d+)?)?|py)")
 _REMOTE = re.compile(r"(?:[\w.-]+@)?(\[[0-9a-f:]+\]|[\w.-]+):[^\s]+", re.I)
 _EXPANSION = re.compile(r"\$\{|\$\w|\x60")
@@ -644,7 +645,7 @@ def _find_heredoc_end(
 
 
 def _heredoc_expansions(body: str) -> str:
-    """Command substitutions an unquoted here-document body still runs."""
+    """Keep command substitutions in an unquoted here-document body."""
     parts: list[str] = []
     index = 0
     length = len(body)
@@ -656,7 +657,7 @@ def _heredoc_expansions(body: str) -> str:
             end = _balanced_paren(body, index + 1)
             index = length if end is None else end
             continue
-        if body.startswith(("$(", "<(", ">("), index):
+        if body.startswith("$(", index):
             end = _balanced_paren(body, index + 1)
             if end is None:
                 parts.append(body[index:])
@@ -2431,18 +2432,24 @@ def _execution_tokens(
     return _lex_shell(protected) or [], literals
 
 
-def _unwrap_env(words: list[str]) -> tuple[list[str], str]:
-    """Return the command and its optional working directory."""
-    index = 0
-    rest = words[1:]
+_INFORMATION_OPTIONS = frozenset({"--help", "--version"})
+
+
+def _unwrap_env(words: list[str]) -> tuple[list[str] | None, str]:
+    """Return the child and its directory. None denotes an information request."""
+    positions = list(_argument_indexes(words, {}))
+    arguments = [words[i] for i in positions]
+    index = 1
     directory = ""
-    while index < len(rest):
-        word = rest[index]
+    while index < len(arguments):
+        word = arguments[index]
         if word == "--":
             index += 1
             break
+        if word in _INFORMATION_OPTIONS:
+            return None, ""
         if word == "--chdir" or re.fullmatch(r"-[iv]*C", word):
-            directory = rest[index + 1] if index + 1 < len(rest) else ""
+            directory = arguments[index + 1] if index + 1 < len(arguments) else ""
             index += 2
             continue
         if match := re.fullmatch(r"(?:--chdir=|-[iv]*C)(.*)", word, re.DOTALL):
@@ -2452,20 +2459,29 @@ def _unwrap_env(words: list[str]) -> tuple[list[str], str]:
         if word == "--unset" or re.fullmatch(r"-[iv]*u", word):
             index += 2
             continue
-        if word.startswith("-") or ("=" in word and not word.startswith("=")):
-            index += 1
-            continue
-        break
-    return rest[index:], directory
+        if not word.startswith("-"):
+            break
+        index += 1
+    while (
+        index < len(arguments)
+        and "=" in arguments[index]
+        and not arguments[index].startswith("=")
+    ):
+        index += 1
+    return words[positions[index] :] if index < len(positions) else [], directory
 
 
-def _skip_valued_options(words: list[str], valued: set[str]) -> int:
+def _skip_valued_options(
+    words: list[str], valued: set[str], *, terminal: frozenset[str] = frozenset()
+) -> int:
     """Index of the first non-option word. A glued ``-oL`` consumes its own value."""
     index = 1
     while index < len(words):
         word = words[index]
         if word == "--":
             return index + 1
+        if word in terminal:
+            return len(words)
         if not word.startswith("-"):
             return index
         name, equals, _value = word.partition("=")
@@ -2490,7 +2506,10 @@ def _after_timeout(words: list[str]) -> list[str]:
 
 def _after_stdbuf(words: list[str]) -> list[str]:
     valued = {"-i", "-o", "-e", "--input", "--output", "--error"}
-    return words[_skip_valued_options(words, valued) :]
+    positions = list(_argument_indexes(words, {}))
+    arguments = [words[i] for i in positions]
+    index = _skip_valued_options(arguments, valued, terminal=_INFORMATION_OPTIONS)
+    return words[positions[index] :] if index < len(positions) else []
 
 
 def _after_taskset(words: list[str]) -> list[str]:
@@ -2511,6 +2530,17 @@ def _command_lookup(words: list[str]) -> bool:
 def unwrap_command(command: list[str]) -> list[str]:
     """Drop sudo, command, env, and other wrappers that hide the real program."""
     return _unwrap_command(command)[0]
+
+
+def is_environment_dump(command: list[str]) -> bool:
+    """Whether the final env or printenv invocation prints environment values."""
+    invoked = unwrap_command(command)
+    if not invoked:
+        return False
+    program = posixpath.basename(invoked[0]).lower()
+    return program == "printenv" or (
+        program == "env" and _unwrap_env(invoked)[0] == []
+    )
 
 
 def unwrap_command_with_cwd(command: list[str], cwd: str) -> tuple[list[str], str]:
@@ -3420,9 +3450,10 @@ def _hybrid_lines(value: str) -> list[str]:
     return lines
 
 
-def _leading_list_operator(value: str) -> bool:
-    return _without_leading_shell_noops(value).lstrip(" \t\r").startswith(
-        ("&&", "||", ";")
+def _leading_list_operator(value: str, *, packed_semicolon: bool = True) -> bool:
+    text = _without_leading_shell_noops(value).lstrip(" \t\r")
+    return text.startswith(("&&", "||")) or (
+        text.startswith(";") and (packed_semicolon or text.rstrip() == ";")
     )
 
 
@@ -3568,14 +3599,19 @@ def _command_run_groups(
                 first_command or guarded
                 or posixpath.basename(executable) in _HYBRID_READERS
             ):
+                argv = [executable, *(item for _, item in rest)]
+                shell_script = _shell_argv_script_index(argv)
                 stop = next(
                     (
                         i for i, (_, item) in enumerate(rest)
-                        if _leading_list_operator(item)
+                        if _leading_list_operator(
+                            item,
+                            packed_semicolon=shell_script is None or i < shell_script,
+                        )
                     ),
                     len(rest),
                 )
-                yield position, [executable, *(item for _, item in rest[:stop])]
+                yield position, argv[: stop + 1]
                 next_start = start + 1 + stop
             else:
                 yield position, value
@@ -3736,9 +3772,26 @@ def _shell_launcher_tail(value: str, tail: list[str]) -> tuple[int, list[str]]:
     end = next(
         (
             index for index, item in enumerate(tail)
-            if item.strip() in _WORD_STOP or _leading_list_operator(item)
+            if item.strip() in _WORD_STOP
+            or _leading_list_operator(item, packed_semicolon=False)
         ),
         len(tail),
+    )
+    # A one-word argv head can be a wrapper around the shell. A packed
+    # semicolon after the script stays inside its positional operand.
+    script = (
+        _shell_argv_script_index([value, *tail[:end]])
+        if _single_shell_word(value)
+        else None
+    )
+    shell_argv = script is not None
+    option_end = script if script is not None else end
+    end = next(
+        (
+            index for index, item in enumerate(tail[:option_end])
+            if _leading_list_operator(item)
+        ),
+        end,
     )
     tail = tail[:end]
     tokens = tokens[split + 1:]
@@ -3781,6 +3834,13 @@ def _shell_launcher_tail(value: str, tail: list[str]) -> tuple[int, list[str]]:
             script = _shell_c_operand(invoked)
             if script is not None:
                 if script == len(invoked) - 1:
+                    if (
+                        consumed < len(tail)
+                        and tail[consumed] in _SHELL_OPTION_END
+                        and _SHELL_COMMAND_OPTION.fullmatch(invoked[-2])
+                    ):
+                        argv.append(tail[consumed])
+                        consumed += 1
                     if consumed == len(tail):
                         return 0, []
                     script_text, consumed = _complete_script_operand(
@@ -3790,7 +3850,10 @@ def _shell_launcher_tail(value: str, tail: list[str]) -> tuple[int, list[str]]:
                 while consumed < len(tail):
                     end = _argv_redirect(tail, consumed, redirects)
                     if end == consumed:
-                        break
+                        if not shell_argv:
+                            break
+                        argv.append(tail[consumed])
+                        end += 1
                     consumed = end
                 if redirects:
                     fragments.append(_argv_shell_text(redirects))
@@ -3900,9 +3963,19 @@ def _shell_c_operand(invoked: list[str]) -> int | None:
             if option == "--" or not option.startswith("-"):
                 break
             if _SHELL_COMMAND_OPTION.fullmatch(option):
-                return index + 1
+                script = index + 1
+                if invoked[script] in _SHELL_OPTION_END:
+                    script += 1
+                return script if script < len(invoked) else None
             index += 2 if option in {"--rcfile", "--init-file", "-o", "-O"} else 1
     return None
+
+
+def _shell_argv_script_index(argv: list[str]) -> int | None:
+    """Locate the shell script in argv, including any launcher prefix."""
+    invoked = unwrap_command(argv)
+    script = _shell_c_operand(invoked)
+    return len(argv) - len(invoked) + script if script is not None else None
 
 
 def _shell_c_script(

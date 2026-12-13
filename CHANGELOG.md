@@ -2,6 +2,17 @@
 
 ## 0.9.2
 
+- Keep process-substitution text in here-document input and preserve
+  semicolon-prefixed `bash -c` argv operands. Honor a Bash child shell's exit
+  status when `--` precedes its script.
+- Resolve `tee` destinations and other overwrite operands in the directory
+  selected by `env -C`. The launching shell resolves its redirects in its own
+  directory. `stdbuf --help` and `--version` exit before launching a child.
+  `env` help and version requests keep the read feature and use benign `exec`
+  scoring.
+- Recognize PostgreSQL dollar-quoted strings in `psql -c` as SQL data. Reject
+  nonstandard JSON number constants with a line number in the package corpus
+  reader. Report duplicate step arrays alongside benchmark label errors.
 - Resolve relative removals in the effective directory, including direct
   `env -C` launches and inline Python after `cd`. Decode shell removal
   operands before folding parent segments and normalize deletion targets and

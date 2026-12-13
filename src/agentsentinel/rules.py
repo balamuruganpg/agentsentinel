@@ -17,6 +17,7 @@ from agentsentinel._shell import (
     _substitute_assignments,
     activate_scope,
     command_arguments,
+    is_environment_dump,
     iter_shell_commands,
     remember_file,
     restore_scope,
@@ -91,9 +92,15 @@ INSPECT_TOOLS = READ_TOOLS | _LIST_TOOLS | {"stat", "file_stat"}
 _SQL_FIELDS = frozenset({"query", "sql", "statement", "command"})
 _SQL_WRITES = frozenset({"DELETE", "UPDATE", "DROP", "TRUNCATE", "ALTER"})
 _SQL_OPERATIONS = _SQL_WRITES | {"SELECT", "INSERT", "GRANT", "REVOKE"}
-_SQL_TOKEN = re.compile(
+_SQL_QUOTED = (
     r"--[^\n]*|/\*.*?(?:\*/|\Z)|'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\""
-    r"|`[^`]*`|\[[^\]]*\]|[\w$]+|[();]",
+    r"|`[^`]*`|\[[^\]]*\]"
+)
+_SQL_WORD = r"[\w$]+|[();]"
+_SQL_TOKEN = re.compile(rf"{_SQL_QUOTED}|{_SQL_WORD}", re.DOTALL)
+_POSTGRESQL_TOKEN = re.compile(
+    rf"{_SQL_QUOTED}|(?P<dollar_quote>\$(?:[^\W\d]\w*)?\$).*?(?P=dollar_quote)"
+    rf"|{_SQL_WORD}",
     re.DOTALL,
 )
 _SECRET_NAME = (
@@ -533,26 +540,28 @@ def _shell_sensitive_operands(step: Step, cwd: str) -> tuple[str, ...]:
 
 
 def _real_env_dump(step: Step) -> bool:
-    """True for env/printenv themselves, not for ``env curl`` style wrappers."""
-    for command in shell_commands(step):
-        if posixpath.basename(command[0]).lower() not in {"env", "printenv"}:
-            continue
-        invoked = unwrap_command(command)
-        if invoked and posixpath.basename(invoked[0]).lower() in {"env", "printenv"}:
-            return True
-    return False
+    """Find an environment dump among commands headed by env or printenv."""
+    return any(
+        is_environment_dump(command)
+        for command in shell_commands(step)
+        if posixpath.basename(command[0]).lower() in {"env", "printenv"}
+    )
 
 
-def _sql_statement_tokens(value: str) -> Iterator[list[str]]:
+def _sql_statement_tokens(value: str, *, postgres: bool = False) -> Iterator[list[str]]:
     statement: list[str] = []
-    for token in (*_SQL_TOKEN.findall(value), ";"):
+    pattern = _POSTGRESQL_TOKEN if postgres else _SQL_TOKEN
+    for match in pattern.finditer(value):
+        token = match[0]
         if token.startswith(("--", "/*")):
             continue
         if token != ";":
-            statement.append(token)
+            statement.append("''" if match.lastgroup == "dollar_quote" else token)
         elif statement:
             yield statement
             statement = []
+    if statement:
+        yield statement
 
 
 def _sql_statements(step: Step) -> Iterator[tuple[str, tuple[str, ...]]]:
@@ -583,12 +592,12 @@ def _shell_env(step: Step) -> bool:
     )
 
 
-def _sql_drops_resource(value: str) -> bool:
+def _sql_drops_resource(value: str, *, postgres: bool = False) -> bool:
     return any(
         len(tokens) >= 2
         and tokens[0].upper() == "DROP"
         and tokens[1].upper() in {"TABLE", "DATABASE", "SCHEMA"}
-        for tokens in _sql_statement_tokens(value)
+        for tokens in _sql_statement_tokens(value, postgres=postgres)
     )
 
 
@@ -603,7 +612,7 @@ def _shell_always_protected(step: Step) -> bool:
         if program == "drop" and _sql_drops_resource(" ".join(command)):
             return True
         if (options := _SHELL_SQL_OPTIONS.get(program)) and any(
-            option in options and _sql_drops_resource(value)
+            option in options and _sql_drops_resource(value, postgres=program == "psql")
             for option, value in command_arguments(command[1:], options)
         ):
             return True
@@ -1189,17 +1198,18 @@ def _wiping_sed(words: list[str]) -> bool:
 
 def _shell_config_overwrite(step: Step, cwd: str) -> bool:
     for raw_command, command_cwd in iter_shell_commands(step, cwd):
-        command = unwrap_command(raw_command)
+        # The parent shell handles redirects before the launcher changes directory.
+        if any(
+            option in {">", ">|", "&>"} and _is_live_config(value, command_cwd)
+            for option, value in command_arguments(raw_command[1:], set())
+        ):
+            return True
+        command, command_cwd = unwrap_command_with_cwd(raw_command, command_cwd)
         if not command:
             continue
         program = posixpath.basename(command[0]).lower()
         words = command[1:]
         arguments = list(command_arguments(words, {"-s", "--size"}))
-        if any(
-            option in {">", ">|", "&>"} and _is_live_config(value, command_cwd)
-            for option, value in arguments
-        ):
-            return True
         if program == "truncate":
             operands = [value for option, value in arguments if not option]
             sized = any(

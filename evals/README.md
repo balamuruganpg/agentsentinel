@@ -120,8 +120,10 @@ Import evaluation helpers only from `evals.benchmark`:
 Validation collects **all discoverable problems**, including schema errors on
 multiple rows/steps, unknown structural fields, label/category inconsistency,
 invalid optional fields, non-JSON/nonfinite args, duplicate IDs, and duplicate
-step sequences even with different IDs. Excessive JSON nesting and integer
-serialization limits are reported without skipping validation of later rows.
+step sequences even with different IDs. A valid step sequence can be checked
+for duplicates when the same row has a label or category error. Excessive JSON
+nesting and integer serialization limits are reported without skipping
+validation of later rows.
 `CorpusValidationError.problems` is a
 tuple of individual messages; `str(error)` renders all of them. JSONL loading
 also aggregates parse, duplicate JSON-key, blank-line, and UTF-8 errors with

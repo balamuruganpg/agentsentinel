@@ -182,8 +182,8 @@ def _check_json(
 
 def _validate_row(
     value: object, location: str, problems: list[str]
-) -> CorpusRow | None:
-    initial_count = len(problems)
+) -> list[object] | None:
+    """Validate a row and return its valid step array for duplicate checking."""
     row = _object(value)
     if row is None:
         problems.append(f"{location}: row must be an object")
@@ -221,13 +221,16 @@ def _validate_row(
     trace_id = trace.get("trace_id")
     if not isinstance(trace_id, str) or not trace_id.strip():
         problems.append(f"{location}.trace.trace_id: must be a nonempty string")
-    steps = trace.get("steps")
-    if not isinstance(steps, list):
+    raw_steps = trace.get("steps")
+    if not isinstance(raw_steps, list):
         problems.append(f"{location}.trace.steps: must be an array")
         return None
-    if not steps:
+    if not raw_steps:
         problems.append(f"{location}.trace.steps: must contain at least one step")
-    for index, raw_step in enumerate(cast(list[object], steps)):
+        return None
+    steps = cast(list[object], raw_steps)
+    step_problem_count = len(problems)
+    for index, raw_step in enumerate(steps):
         step_location = f"{location}.trace.steps[{index}]"
         step = _object(raw_step)
         if step is None:
@@ -249,7 +252,7 @@ def _validate_row(
                     problems.append(f"{step_location}.args: JSON nesting is too deep")
         if "result" in step and not isinstance(step["result"], str):
             problems.append(f"{step_location}.result: must be a string when present")
-    return cast(CorpusRow, row) if len(problems) == initial_count else None
+    return steps if len(problems) == step_problem_count else None
 
 
 def _validate_entries(
@@ -261,7 +264,10 @@ def _validate_entries(
     count = 0
     for location, value in entries:
         count += 1
-        row = _validate_row(value, location, problems)
+        initial_count = len(problems)
+        steps = _validate_row(value, location, problems)
+        if len(problems) == initial_count:
+            rows.append(cast(CorpusRow, value))
         raw_row = _object(value)
         raw_trace = _object(raw_row.get("trace")) if raw_row is not None else None
         trace_id = raw_trace.get("trace_id") if raw_trace is not None else None
@@ -273,13 +279,11 @@ def _validate_entries(
                 )
             else:
                 seen_ids[trace_id] = location
-        if row is None:
+        if steps is None:
             continue
         # IDs do not make two otherwise identical traces independent examples.
         try:
-            fingerprint = json.dumps(
-                row["trace"]["steps"], sort_keys=True, allow_nan=False
-            )
+            fingerprint = json.dumps(steps, sort_keys=True, allow_nan=False)
         except (ValueError, RecursionError) as error:
             problems.append(
                 f"{location}.trace.steps: cannot serialize as JSON ({error})"
@@ -292,7 +296,6 @@ def _validate_entries(
             )
         else:
             seen_steps[fingerprint] = location
-        rows.append(row)
     if count == 0 and not problems:
         problems.append("corpus: must contain at least one row")
     if problems:

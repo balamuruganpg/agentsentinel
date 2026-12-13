@@ -14,6 +14,10 @@ class CorpusRow:
     category: str
 
 
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"{value} is not a JSON number")
+
+
 def read_corpus(path: str | Path) -> tuple[CorpusRow, ...]:
     rows: list[CorpusRow] = []
     with Path(path).open(encoding="utf-8-sig") as source:
@@ -21,7 +25,7 @@ def read_corpus(path: str | Path) -> tuple[CorpusRow, ...]:
             if not line.strip():
                 continue
             try:
-                value: object = json.loads(line)
+                value: object = json.loads(line, parse_constant=_reject_constant)
             except ValueError as exc:
                 raise ValueError(f"{path}:{number}: invalid JSON: {exc}") from exc
             if not isinstance(value, dict) or not isinstance(value.get("trace"), dict):
