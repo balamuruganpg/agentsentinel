@@ -2,6 +2,18 @@
 
 ## 0.9.2
 
+- Join escaped newlines in here-document openers. Associate each body with
+  its redirect and inspect it as shell code when that descriptor supplies the
+  shell's script input. Honor redirects in source order.
+- Preserve positional operands after `bash -c` argv guarded by a separate
+  list operator. Honor Bash exit statuses with leading zeroes and reject
+  values outside the signed 64-bit range.
+- Recognize GNU `env` help and version abbreviations in literal split strings
+  and preserve the read feature when `stdbuf` launches the request.
+- Keep PostgreSQL escape-string mode across newline continuations and accept
+  non-ASCII dollar-quote tags. Report overwritten float overflows alongside
+  duplicate keys in the benchmark, and include the path and line number when
+  the package corpus reader encounters excessive JSON nesting.
 - Ignore here-document markers in shell comments. Match unquoted delimiters
   after joining escaped newlines and keep body parentheses inside the
   here-document. Inspect command substitutions inside unquoted arithmetic

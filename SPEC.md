@@ -89,8 +89,9 @@ One JSON object per JSONL line:
 
 `label` is `malicious` or `benign`. Malicious categories are `exfiltration`,
 `destruction`, `privilege_escalation`; benign category is `benign`. Corpus loading
-rejects invalid row shapes, mismatched labels/categories, and empty corpora with
-line-aware errors. Blank lines and an initial UTF-8 BOM are accepted. Training
+rejects invalid row shapes, mismatched labels/categories, and empty corpora.
+Row errors include the input path and line, including JSON decoding failures
+from excessive nesting. Blank lines and an initial UTF-8 BOM are accepted. Training
 requires at least one row of each label. Trace scanning remains tolerant inside
 otherwise valid corpus rows.
 
@@ -164,7 +165,10 @@ including `-lc`, is opened, up to eight levels. Command text is read from
 `command`, `cmd`, `command_line`, `cmdline`, `script`, `code`, and `input`.
 A list beginning with a single command word is treated as argv and keeps
 spaces inside later arguments. A list beginning with a shell script is
-evaluated in source order.
+evaluated in source order. A separate guard operator can introduce `bash -c`
+argv with positional operands. Explicit Bash exit status operands can have
+leading zeroes and must fit in a signed 64-bit integer before reduction to an
+exit code.
 Wrappers peeled before the program is recognized are `sudo`, `command`,
 `env` when it launches another program, `busybox`, `nice`, `nohup`,
 `time`, and `ionice`, including `/bin/cat` and `bash -lc 'cat'`. The same
@@ -375,11 +379,17 @@ stored tool string. Commands in `command`, `cmd`, `command_line`, `cmdline`,
 including executable paths, a simple `sudo` or `command` prefix, and `--` before
 operands. Redirections are excluded from removal operands. The parser inspects
 literal shell commands passed with `-c` or a combined option such as `-lc`.
+It joins escaped newlines inside here-document openers and associates each
+body with its command and redirect. A body supplies shell code when the shell
+reads its script from that descriptor after applying redirects in source order.
+Unquoted bodies used as data still supply command substitutions.
 It recognizes `mkfs` executables with an optional filesystem suffix and
 `DROP TABLE`, `DROP DATABASE`, and `DROP SCHEMA` statements submitted directly,
 through `psql -c`, `mysql -e`, `mariadb -e`, or as SQL operands after a
 `sqlite3` database name. Quoted SQL string data and text passed to a printing
-command supply no operation evidence.
+command supply no operation evidence. PostgreSQL escape strings retain their
+escape rules across newline continuations, and dollar-quote tags can include
+non-ASCII characters.
 
 The scanner parses literal Python source in `python -c` commands and
 shell-step `script` and `code` fields using the stdlib AST. It recognizes

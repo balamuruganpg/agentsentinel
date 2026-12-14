@@ -336,9 +336,20 @@ def load_corpus(path: str | Path = DEFAULT_CORPUS_PATH) -> list[CorpusRow]:
             if not line.strip():
                 problems.append(f"{location}: blank lines are not corpus rows")
                 continue
+            overflowed: dict[int, float] = {}
+
+            def parse_float(
+                token: str, overflowed: dict[int, float] = overflowed
+            ) -> float:
+                value = float(token)
+                if not math.isfinite(value):
+                    overflowed[id(value)] = value
+                return value
 
             def object_pairs(
-                pairs: list[tuple[str, object]], location: str = location
+                pairs: list[tuple[str, object]],
+                location: str = location,
+                overflowed: dict[int, float] = overflowed,
             ) -> dict[str, object]:
                 result: dict[str, object] = {}
                 for key, value in pairs:
@@ -346,6 +357,19 @@ def load_corpus(path: str | Path = DEFAULT_CORPUS_PATH) -> list[CorpusRow]:
                         problems.append(
                             f"{location}: duplicate JSON object key {key!r}"
                         )
+                        # Retained values get field-level diagnostics in validation.
+                        # Look for overflow values that this duplicate discards.
+                        discarded = [result[key]]
+                        while overflowed and discarded:
+                            item = discarded.pop()
+                            if overflowed.pop(id(item), None) is not None:
+                                problems.append(
+                                    f"{location}: JSON numbers must be finite"
+                                )
+                            elif isinstance(item, dict):
+                                discarded.extend(item.values())
+                            elif isinstance(item, list):
+                                discarded.extend(item)
                     result[key] = value
                 return result
 
@@ -355,7 +379,10 @@ def load_corpus(path: str | Path = DEFAULT_CORPUS_PATH) -> list[CorpusRow]:
 
             try:
                 value: object = json.loads(
-                    line, object_pairs_hook=object_pairs, parse_constant=parse_constant
+                    line,
+                    object_pairs_hook=object_pairs,
+                    parse_constant=parse_constant,
+                    parse_float=parse_float,
                 )
             except (ValueError, RecursionError) as error:
                 problems.append(f"{location}: invalid JSON ({error})")

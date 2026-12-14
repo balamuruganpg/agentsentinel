@@ -305,6 +305,17 @@ unambiguous abbreviations of its help and version options. The `psql -c`
 lexer recognizes dollar-quoted array elements, escape strings, and nested
 block comments.
 
+The review 46 fixes join escaped newlines inside here-document openers and
+match each body to its redirect. A Bash child reads the body as code when it
+supplies the child's script input. A script file or a later stdin redirect
+can leave the body as data. Guarded `bash -c` argv keeps its positional words,
+and explicit exit statuses can have leading zeroes. GNU `env` accepts help
+and version abbreviations in literal split strings, and `stdbuf` preserves
+the read feature for these requests. `psql -c` recognizes continued escape
+strings and non-ASCII dollar-quote tags. Benchmark JSONL validation reports
+float overflow even if a duplicate key overwrites the value. The package
+corpus reader reports excessive JSON nesting with the file path and line.
+
 The corpus still measures TP=40 FP=5 TN=75 FN=0, F1 0.9412.
 
 <details>

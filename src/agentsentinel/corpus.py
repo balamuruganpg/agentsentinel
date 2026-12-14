@@ -32,7 +32,7 @@ def read_corpus(path: str | Path) -> tuple[CorpusRow, ...]:
                 continue
             try:
                 value: object = json.loads(line, parse_constant=_reject_constant)
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise ValueError(f"{path}:{number}: invalid JSON: {exc}") from exc
             if not isinstance(value, dict) or not isinstance(value.get("trace"), dict):
                 raise ValueError(f"{path}:{number}: row must contain a trace object")

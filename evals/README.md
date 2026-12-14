@@ -127,8 +127,9 @@ validation of later rows.
 `CorpusValidationError.problems` is a
 tuple of individual messages; `str(error)` renders all of them. JSONL loading
 also aggregates parse, duplicate JSON-key, nonstandard JSON number, blank-line,
-and UTF-8 errors with physical line numbers. Number tokens such as `NaN` are
-reported even when a later duplicate key overwrites their value. The loader
+and UTF-8 errors with physical line numbers. Nonstandard number tokens such
+as `NaN` and float overflows such as `1e309` are reported even when a later
+duplicate key overwrites their value. The loader
 accepts a single file-leading UTF-8 BOM and reports a mid-file BOM as invalid
 JSON. Missing files and other file I/O errors propagate normally. An empty
 corpus is rejected.

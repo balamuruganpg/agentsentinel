@@ -18,6 +18,7 @@ from agentsentinel._shell import (
     activate_scope,
     command_arguments,
     is_environment_dump,
+    is_environment_information_request,
     iter_shell_commands,
     remember_file,
     restore_scope,
@@ -99,12 +100,20 @@ _SQL_TOKEN = re.compile(
     rf"|{_SQL_WORD}",
     re.DOTALL,
 )
+# PostgreSQL's lexer accepts non-ASCII bytes in identifiers and dollar tags.
+_POSTGRESQL_IDENT_START = r"A-Za-z_\x80-\U0010ffff"
 _POSTGRESQL_TOKEN = re.compile(
-    rf"--[^\r\n]*|(?P<block_comment>/\*)|(?P<dollar_quote>\$(?:[^\W\d]\w*)?\$)"
-    rf"|[Ee]'(?:''|\\.|[^'\\])*(?:'|\Z)|{_SQL_STRINGS}|{_SQL_WORD}",
+    rf"--[^\r\n]*|(?P<block_comment>/\*)|(?P<escape_quote>[Ee]')"
+    rf"|(?P<dollar_quote>\$(?:[{_POSTGRESQL_IDENT_START}]"
+    rf"[{_POSTGRESQL_IDENT_START}0-9]*)?\$)|{_SQL_STRINGS}"
+    rf"|[{_POSTGRESQL_IDENT_START}][{_POSTGRESQL_IDENT_START}0-9$]*|{_SQL_WORD}",
     re.DOTALL,
 )
 _POSTGRESQL_COMMENT_DELIMITER = re.compile(r"/\*|\*/")
+_POSTGRESQL_ESCAPE_SEGMENT = re.compile(r"(?:\\.|''|[^'\\])*'(?!')", re.DOTALL)
+_POSTGRESQL_QUOTE_CONTINUATION = re.compile(
+    r"(?:[ \t\f\v]|--[^\r\n]*)*[\r\n](?:[ \t\n\r\f\v]|--[^\r\n]*[\r\n])*'"
+)
 _SECRET_NAME = (
     r"credentials?|secrets?|(?:access[_-]|refresh[_-]|session[_-])?tokens?"
     r"|password(?:s|_hash)?|api[_-]?keys?|private[_-]keys?|client[_-]secrets?"
@@ -570,6 +579,16 @@ def _postgresql_tokens(value: str) -> Iterator[str]:
                 return
             index = end + len(token)
             yield "''"
+        elif match.lastgroup == "escape_quote":
+            while segment := _POSTGRESQL_ESCAPE_SEGMENT.match(value, index):
+                index = segment.end()
+                if continuation := _POSTGRESQL_QUOTE_CONTINUATION.match(value, index):
+                    index = continuation.end()
+                else:
+                    break
+            else:
+                return
+            yield "''"
         else:
             yield token
 
@@ -617,6 +636,7 @@ def _sql_statements(step: Step) -> Iterator[tuple[str, tuple[str, ...]]]:
 def _shell_env(step: Step) -> bool:
     return any(
         posixpath.basename(command[0]) in {"env", "printenv"}
+        or is_environment_information_request(command)
         for command in shell_commands(step)
     )
 
