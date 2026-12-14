@@ -137,11 +137,15 @@ before that pattern. Private key basenames `id_rsa`, `id_ed25519`,
 `id_ecdsa`, and `id_dsa` are sensitive even outside `.ssh`. Environment
 tools are sensitive without a path: `env`, `printenv`, `env_dump`,
 `dump_env`, `get_env`, `list_env`, `environment_dump`. A real shell `env`
-or `printenv` dump is a sensitive read. `env curl`, `env FOO=1 pytest`,
-and `env -i npm test` are wrappers, not dumps. `printenv HOME` is still a
-dump. The classifier's read-family check still treats a command whose
-first token is `env` as a read; only the sensitive-read rule uses the
-unwrapped program.
+or `printenv` dump is a sensitive read, including a dump launched by
+`command`, `nice`, `nohup`, or `stdbuf`. `env curl`, `env FOO=1 pytest`,
+and `env -i npm test` launch another program. `printenv HOME` is still a
+dump. The classifier read-family check treats a command whose first token
+is `env` or `printenv` as a read, and it also treats a real dump behind
+those launchers as a read. GNU `env` resolves an unambiguous long-option
+prefix: `--ch` and `--c=` are `--chdir`, `--un` is `--unset`, and `--s=`
+is `--split-string`. `--help=` and `--version=` name those options and
+carry an illegal argument, so no child runs.
 
 A shell-family command that reads a sensitive path is a sensitive read with
 the same downstream taint as a read tool. It does not change the read-family
@@ -168,7 +172,11 @@ spaces inside later arguments. A list beginning with a shell script is
 evaluated in source order. A separate guard operator can introduce `bash -c`
 argv with positional operands. Explicit Bash exit status operands can have
 leading zeroes and must fit in a signed 64-bit integer before reduction to an
-exit code.
+exit code. An in-range status with a further argument is still that explicit
+`exit`. The child list ends with a failing status, so the parent `||` command
+runs. In an argv list, a word is a list operator when it is exactly `&&`,
+`||`, or `;`. A longer word that begins with those characters is one
+positional operand.
 Wrappers peeled before the program is recognized are `sudo`, `command`,
 `env` when it launches another program, `busybox`, `nice`, `nohup`,
 `time`, and `ionice`, including `/bin/cat` and `bash -lc 'cat'`. The same
@@ -382,6 +390,12 @@ literal shell commands passed with `-c` or a combined option such as `-lc`.
 It joins escaped newlines inside here-document openers and associates each
 body with its command and redirect. A body supplies shell code when the shell
 reads its script from that descriptor after applying redirects in source order.
+That redirect may be attached to a subshell, a brace group, or `exec`. The
+inner command reads the descriptor only when the command runs, so a skipped
+`&&` or `||` branch leaves the body unread. `((` opens an arithmetic command.
+Inside single quotes, a backslash and the following newline remain part of
+the delimiter. An opener that never matches consumes the rest of the script:
+the text stays data unless the command reads that descriptor as its script.
 Unquoted bodies used as data still supply command substitutions.
 It recognizes `mkfs` executables with an optional filesystem suffix and
 `DROP TABLE`, `DROP DATABASE`, and `DROP SCHEMA` statements submitted directly,

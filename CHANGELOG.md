@@ -79,6 +79,14 @@
   (round-7 finding 20). A wrapper and its child represent two execution steps,
   so collapsing them into one would broaden the existing bridge. The flat
   one-step bridge and two-step cutoff still apply.
+- Treat a here-document on a subshell, brace group, or `exec bash -s` as that
+  shell's script, and leave the body unread on a `&&` or `||` branch that does
+  not run. Keep a physical newline inside a single-quoted opener. Accept
+  unambiguous GNU `env` abbreviations (`--ch`, `--un`, `--split=`), including
+  `--help=` and `--version=` with an illegal argument. A dump behind `nice`,
+  `command`, `nohup`, or `stdbuf` is a sensitive read. One argv word that only
+  starts with `&&` is positional. Extra `exit` arguments still end the child
+  list.
 - The measurement corpus stays at TP=40 FP=5 TN=75 FN=0, F1 0.9412,
   FPR 0.0625, with recall 1.0000 for each category.
 

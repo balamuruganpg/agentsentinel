@@ -180,7 +180,7 @@ _CONDITIONAL_PARAMETER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:?)([-+])")
 _SHELL_WORD_BREAKS = frozenset(_SEPARATORS + " \t\r<>")
 _HEREDOC_REDIRECT = re.compile(
     r"""<(?:\\\n)*<(?P<tabs>(?:(?:\\\n)*-)?)(?:[ \t]|\\\n)*"""
-    r"""(?P<word>(?:'[^'\n]*'|"(?:[^"\\\n]|\\[\s\S])*"|"""
+    r"""(?P<word>(?:'[^']*'|"(?:[^"\\\n]|\\[\s\S])*"|"""
     r"""\\[\s\S]|[^ \t\r\n'"\\();&|<>])+)(?=$|[ \t\r\n();&|<>])"""
 )
 _PYTHON_HEREDOC = re.compile(
@@ -675,7 +675,7 @@ def _heredoc_redirect(value: str, index: int) -> tuple[_Heredoc, int] | None:
     redirect = _HEREDOC_REDIRECT.match(value, index)
     if redirect is None:
         return None
-    word = _join_heredoc_lines(redirect["word"])
+    word = _join_heredoc_lines(redirect["word"], respect_quotes=True)
     if not word or word.startswith("#"):
         return None
     delimiter = shlex.split(word)[0]
@@ -683,10 +683,40 @@ def _heredoc_redirect(value: str, index: int) -> tuple[_Heredoc, int] | None:
     return _Heredoc(delimiter, literal, bool(redirect["tabs"])), redirect.end()
 
 
-def _join_heredoc_lines(value: str) -> str:
-    return re.sub(
-        r"\\([\\\n])", lambda match: "" if match[1] == "\n" else match[0], value
-    )
+def _join_heredoc_lines(value: str, *, respect_quotes: bool = False) -> str:
+    """Drop backslash-newline continuations. Single quotes keep both characters."""
+    if not respect_quotes:
+        return re.sub(
+            r"\\([\\\n])", lambda match: "" if match[1] == "\n" else match[0], value
+        )
+    parts: list[str] = []
+    index = 0
+    length = len(value)
+    single = False
+    double = False
+    while index < length:
+        char = value[index]
+        if single:
+            parts.append(char)
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            nxt = value[index + 1]
+            if nxt == "\n":
+                index += 2
+                continue
+            parts.append(char + nxt)
+            index += 2
+            continue
+        if char == "'" and not double:
+            single = True
+        elif char == '"':
+            double = not double
+        parts.append(char)
+        index += 1
+    return "".join(parts)
 
 
 def _heredoc_expansions(body: str) -> str:
@@ -814,9 +844,21 @@ def _strip_heredoc_bodies(value: str) -> str:
                 body_at = index + 1
                 residues: list[str] = []
                 scripts: list[str] = []
+                unclosed = False
                 for number, heredoc in enumerate(pending):
                     found = heredoc.find_end(value, body_at)
                     if found is None:
+                        # The delimiter never occurs. Bash keeps the remainder
+                        # as this body, including every later line.
+                        body = value[body_at:]
+                        if number in running:
+                            scripts.append(_strip_heredoc_bodies(body))
+                        elif not heredoc.literal and (
+                            residue := _heredoc_expansions(body)
+                        ):
+                            residues.append(residue)
+                        body_at = length
+                        unclosed = True
                         break
                     body = value[body_at : found[0]]
                     if number in running:
@@ -824,16 +866,18 @@ def _strip_heredoc_bodies(value: str) -> str:
                     elif not heredoc.literal and (residue := _heredoc_expansions(body)):
                         residues.append(residue)
                     body_at = found[1]
-                else:
-                    if residues:
-                        parts.append(" " + " ".join(residues))
-                    if scripts or _text_follows_heredoc(value, body_at):
-                        parts.append("\n")
-                    parts.extend(scripts)
-                    pending.clear()
-                    index = line_start = body_at
-                    continue
+                if residues:
+                    parts.append(" " + " ".join(residues))
+                if scripts or (
+                    not unclosed and _text_follows_heredoc(value, body_at)
+                ):
+                    parts.append("\n")
+                parts.extend(scripts)
                 pending.clear()
+                if unclosed:
+                    return "".join(parts)
+                index = line_start = body_at
+                continue
             parts.append("\n")
             line_start = index + 1
             index += 1
@@ -1271,48 +1315,223 @@ def _expand_ansi_c(value: str, *, strip_comments: bool = False) -> str:
     return "".join(parts)
 
 
+def _is_heredoc_operator(token: str, literals: dict[str, str]) -> bool:
+    return (
+        _is_redirect(token, literals) and _restore_shell_word(token, literals) == "<<"
+    )
+
+
+def _apply_heredoc_redirect(
+    tokens: list[str],
+    index: int,
+    literals: dict[str, str],
+    counter: list[int],
+    descriptors: dict[str, int],
+    touched: set[str],
+) -> int:
+    """Record one redirect and return the index after its target."""
+    operator = _restore_shell_word(tokens[index], literals)
+    index += 1
+    target = ""
+    if index < len(tokens) and tokens[index] not in _WORD_STOP:
+        target = _restore_shell_word(tokens[index], literals)
+        index += 1
+    fd = _fd_number(_printf_redirect_fd(operator))
+    assert fd is not None
+    touched.add(fd)
+    if operator == "<<":
+        descriptors[fd] = counter[0]
+        counter[0] += 1
+    elif operator in {"<&", ">&"}:
+        move = target.endswith("-")
+        source = _fd_number(target[:-1] if move else target)
+        if source != fd:
+            descriptors.pop(fd, None)
+            if source is not None and source in descriptors:
+                descriptors[fd] = descriptors[source]
+                if move:
+                    del descriptors[source]
+    else:
+        descriptors.pop(fd, None)
+        if operator in {"&>", "&>>"}:
+            descriptors.pop("2", None)
+            touched.add("2")
+    return index
+
+
+def _heredoc_redirect_suffix(
+    tokens: list[str],
+    index: int,
+    literals: dict[str, str],
+    counter: list[int],
+) -> tuple[int, dict[str, int], set[str]]:
+    """Redirects attached to the command that just closed."""
+    descriptors: dict[str, int] = {}
+    touched: set[str] = set()
+    while index < len(tokens) and _is_redirect(tokens[index], literals):
+        index = _apply_heredoc_redirect(
+            tokens, index, literals, counter, descriptors, touched
+        )
+    return index, descriptors, touched
+
+
+def _heredoc_simple(
+    tokens: list[str],
+    index: int,
+    literals: dict[str, str],
+    found: set[int],
+    counter: list[int],
+    closing: str | None,
+) -> tuple[int, bool, bool]:
+    """One simple command. Inherited stdin is fd 0 with no redirect of its own."""
+    words: list[str] = []
+    descriptors: dict[str, int] = {}
+    touched: set[str] = set()
+    while index < len(tokens):
+        token = tokens[index]
+        if token in _WORD_STOP or (closing is not None and token == closing):
+            break
+        if _is_redirect(token, literals):
+            index = _apply_heredoc_redirect(
+                tokens, index, literals, counter, descriptors, touched
+            )
+            continue
+        word = _restore_command_word(token, literals)
+        if not words and _ASSIGN_PREFIX.match(word):
+            index += 1
+            continue
+        words.append(word)
+        index += 1
+    script_fd = _shell_script_fd(unwrap_command(words))
+    if script_fd is not None and script_fd in descriptors:
+        found.add(descriptors[script_fd])
+    inherited = script_fd == "0" and "0" not in touched
+    return index, _command_succeeds(words), inherited
+
+
+def _heredoc_arithmetic(
+    tokens: list[str],
+    index: int,
+    literals: dict[str, str],
+    counter: list[int],
+) -> tuple[int, bool, bool]:
+    """``(( ... ))`` evaluates an expression. It does not run a shell script."""
+    depth = 2
+    index += 1
+    while index < len(tokens) and depth > 0:
+        token = tokens[index]
+        if token == "((":
+            depth += 2
+        elif token == "(":
+            depth += 1
+        elif token == "))":
+            depth -= 2
+        elif token == ")":
+            depth -= 1
+        elif _is_heredoc_operator(token, literals):
+            counter[0] += 1
+            index += 1
+            if index < len(tokens) and tokens[index] not in _WORD_STOP:
+                index += 1
+            continue
+        index += 1
+    index, _descriptors, _touched = _heredoc_redirect_suffix(
+        tokens, index, literals, counter
+    )
+    return index, True, False
+
+
+def _heredoc_group(
+    tokens: list[str],
+    index: int,
+    literals: dict[str, str],
+    found: set[int],
+    counter: list[int],
+    closer: str,
+) -> tuple[int, bool, bool]:
+    """A subshell or brace group. Redirects after the closer apply to its body."""
+    index, ok, inner_reads = _heredoc_commands(
+        tokens, index + 1, literals, found, counter, closer
+    )
+    if index < len(tokens) and tokens[index] == closer:
+        index += 1
+    index, descriptors, touched = _heredoc_redirect_suffix(
+        tokens, index, literals, counter
+    )
+    if inner_reads and "0" in descriptors:
+        found.add(descriptors["0"])
+    return index, ok, inner_reads and "0" not in touched
+
+
+def _heredoc_commands(
+    tokens: list[str],
+    index: int,
+    literals: dict[str, str],
+    running: set[int],
+    counter: list[int],
+    closing: str | None,
+) -> tuple[int, bool, bool]:
+    """Walk one list. Return the next index, its status, and inherited-stdin use."""
+    prev_op = ";"
+    prev_ok = True
+    reads_stdin = False
+    while index < len(tokens):
+        token = tokens[index]
+        if closing is not None and token == closing:
+            break
+        if token in _LIST_END or token in _PIPES:
+            prev_op = token if token in {"&&", "||"} else ";"
+            index += 1
+            continue
+        executes = (prev_op != "&&" or prev_ok) and (prev_op != "||" or not prev_ok)
+        started = index
+        negated = token == "!" and index + 1 < len(tokens)
+        if negated:
+            index += 1
+            token = tokens[index]
+            if closing is not None and token == closing:
+                break
+        found: set[int] = set()
+        if token == "((":
+            index, ok, inherited = _heredoc_arithmetic(
+                tokens, index, literals, counter
+            )
+        elif token in {"(", "{"}:
+            index, ok, inherited = _heredoc_group(
+                tokens,
+                index,
+                literals,
+                found,
+                counter,
+                ")" if token == "(" else "}",
+            )
+        else:
+            index, ok, inherited = _heredoc_simple(
+                tokens, index, literals, found, counter, closing
+            )
+        if negated:
+            ok = not ok
+        if executes:
+            running.update(found)
+            prev_ok = ok
+            reads_stdin = reads_stdin or inherited
+        if index == started:
+            index += 1
+    return index, prev_ok, reads_stdin
+
+
 def _shell_heredoc_indexes(header: str) -> set[int]:
-    """Find which pending here-documents supply a shell's script descriptor."""
+    """Find which pending here-documents supply a shell's script descriptor.
+
+    A skipped ``&&`` / ``||`` branch does not read its body. Redirects on a
+    subshell or brace group belong to the commands inside that group. ``exec``
+    replaces the shell after those redirects, so ``exec bash -s`` reads them.
+    ``(( ... ))`` is arithmetic and does not.
+    """
     tokens, literals = _execution_tokens(header, capture_substitutions=True)
     tokens = _separate_control_tokens(tokens)
     running: set[int] = set()
-    number = 0
-    start = 0
-    for end, token in enumerate([*tokens, "\n"]):
-        if token not in _WORD_STOP:
-            continue
-        command = _move_leading_redirects(tokens[start:end], literals)
-        start = end + 1
-        words: list[str] = []
-        descriptors: dict[str, int] = {}
-        arguments = iter(command)
-        for word in arguments:
-            if not _is_redirect(word, literals):
-                words.append(_restore_command_word(word, literals))
-                continue
-            operator = _restore_shell_word(word, literals)
-            target = _restore_shell_word(next(arguments, ""), literals)
-            fd = _fd_number(_printf_redirect_fd(operator))
-            assert fd is not None
-            if operator == "<<":
-                descriptors[fd] = number
-                number += 1
-            elif operator in {"<&", ">&"}:
-                move = target.endswith("-")
-                source = _fd_number(target[:-1] if move else target)
-                if source != fd:
-                    descriptors.pop(fd, None)
-                    if source is not None and source in descriptors:
-                        descriptors[fd] = descriptors[source]
-                        if move:
-                            del descriptors[source]
-            else:
-                descriptors.pop(fd, None)
-                if operator in {"&>", "&>>"}:
-                    descriptors.pop("2", None)
-        script_fd = _shell_script_fd(unwrap_command(words))
-        if script_fd is not None and script_fd in descriptors:
-            running.add(descriptors[script_fd])
+    _heredoc_commands(tokens, 0, literals, running, [0], None)
     return running
 
 
@@ -2483,8 +2702,36 @@ def _execution_tokens(
 
 
 _INFORMATION_OPTIONS = frozenset({"--help", "--version"})
+# Every GNU env long option, so an abbreviation is unambiguous or it is not one.
+_ENV_LONG_OPTIONS = (
+    "--ignore-environment",
+    "--null",
+    "--unset",
+    "--chdir",
+    "--split-string",
+    "--block-signal",
+    "--default-signal",
+    "--ignore-signal",
+    "--list-signal-handling",
+    "--debug",
+    "--help",
+    "--version",
+)
 _ENV_SPLIT_OPTION = re.compile(r"--split-string(?:=(.*))?|-[iv]*S(.*)", re.DOTALL)
 _ENV_SPLIT_ESCAPES = dict(zip("fnrtv#$\"'\\", "\f\n\r\t\v#$\"'\\", strict=True))
+
+
+def _gnu_long_option(
+    word: str, options: tuple[str, ...]
+) -> tuple[str, bool, str] | None:
+    """Unambiguous long option, whether ``=`` was present, and the attached text."""
+    if not word.startswith("--") or len(word) <= 2:
+        return None
+    name, equals, value = word.partition("=")
+    matches = [option for option in options if option.startswith(name)]
+    if len(matches) != 1:
+        return None
+    return matches[0], bool(equals), value
 
 
 def _split_env_string(text: str) -> list[str] | None:
@@ -2546,19 +2793,55 @@ def _unwrap_env(words: list[str]) -> tuple[list[str] | None, str]:
         if word == "--":
             index += 1
             break
-        if word.startswith("--") and len(word) > 2 and any(
-            option.startswith(word) for option in _INFORMATION_OPTIONS
-        ):
-            return None, ""
-        if word == "--chdir" or re.fullmatch(r"-[iv]*C", word):
+        resolved = _gnu_long_option(word, _ENV_LONG_OPTIONS)
+        if resolved is not None:
+            canon, has_value, value = resolved
+            if canon in _INFORMATION_OPTIONS:
+                # `--help=foo` names that option and does not launch a child.
+                return None, ""
+            if canon == "--chdir":
+                if has_value:
+                    directory = value
+                    index += 1
+                else:
+                    directory = (
+                        arguments[index + 1] if index + 1 < len(arguments) else ""
+                    )
+                    index += 2
+                continue
+            if canon == "--unset":
+                index += 1 if has_value else 2
+                continue
+            if canon == "--split-string":
+                split_at = index
+                text = value if has_value else None
+                if text is None:
+                    split_at += 1
+                    if split_at == len(arguments):
+                        break
+                    text = arguments[split_at]
+                split = _split_env_string(text)
+                if split is None:
+                    break
+                tail = words[positions[split_at] + 1 :]
+                split_words = [
+                    _LiteralRedirect(item) if _is_redirect(item, {}) else item
+                    for item in split
+                ]
+                words = [words[0], *split_words, *tail]
+                positions = list(_argument_indexes(words, {}))
+                arguments = [words[i] for i in positions]
+                index = 1
+                continue
+        if re.fullmatch(r"-[iv]*C", word):
             directory = arguments[index + 1] if index + 1 < len(arguments) else ""
             index += 2
             continue
-        if match := re.fullmatch(r"(?:--chdir=|-[iv]*C)(.*)", word, re.DOTALL):
+        if match := re.fullmatch(r"-[iv]*C(.*)", word, re.DOTALL):
             directory = match[1]
             index += 1
             continue
-        if word == "--unset" or re.fullmatch(r"-[iv]*u", word):
+        if re.fullmatch(r"-[iv]*u", word):
             index += 2
             continue
         if match := _ENV_SPLIT_OPTION.fullmatch(word):
@@ -2610,7 +2893,8 @@ def _skip_valued_options(
             ]
             if len(matches) == 1:
                 name = matches[0]
-        if not equals and name in terminal:
+        if name in terminal:
+            # `--help=foo` is that option with an illegal argument. No child.
             return len(words)
         if not word.startswith("-"):
             return index
@@ -3611,10 +3895,19 @@ def _hybrid_lines(value: str) -> list[str]:
 
 
 def _leading_list_operator(value: str, *, packed_semicolon: bool = True) -> bool:
+    """Whether this entry is a list operator rather than one argv operand.
+
+    Packed shell text may begin with an operator and the command it guards.
+    One argv word that only starts with ``&&``, ``||``, or ``;`` is a
+    positional operand. ``packed_semicolon`` selects that packed-text reading.
+    """
     text = _without_leading_shell_noops(value).lstrip(" \t\r")
-    return text.startswith(("&&", "||")) or (
-        text.startswith(";") and (packed_semicolon or text.rstrip() == ";")
-    )
+    if text.startswith(("&&", "||")):
+        if packed_semicolon:
+            return True
+        operator = "&&" if text.startswith("&&") else "||"
+        return text.rstrip() == operator
+    return text.startswith(";") and (packed_semicolon or text.rstrip() == ";")
 
 
 def _join_split_groups(entries: list[tuple[int, str]]) -> Iterator[tuple[int, str]]:
@@ -4130,7 +4423,32 @@ def _shell_c_operand(invoked: list[str]) -> int | None:
     return index if command and index < len(invoked) else None
 
 
+def _peel_exec(words: list[str]) -> list[str]:
+    """Command that ``exec`` would run, or the original words."""
+    if not words or posixpath.basename(words[0]).lower() != "exec":
+        return words
+    index = 1
+    while index < len(words):
+        option = words[index]
+        if option == "--":
+            return words[index + 1 :]
+        if option == "-a":
+            index += 2
+            continue
+        if (
+            option.startswith("-")
+            and not option.startswith("--")
+            and len(option) > 1
+            and set(option[1:]) <= {"c", "l"}
+        ):
+            index += 1
+            continue
+        break
+    return words[index:]
+
+
 def _shell_script_fd(invoked: list[str]) -> str | None:
+    invoked = unwrap_command(_peel_exec(invoked))
     if not invoked or posixpath.basename(invoked[0]).lower() not in _SHELLS:
         return None
     index, command, stdin = _shell_startup(invoked)
@@ -4675,7 +4993,8 @@ def _run_simple(
             if status is None or not -(2**63) <= status < 2**63:
                 dirs.exit_status = False
             elif len(arguments) > 1:
-                return False
+                # `exit 0 extra` still leaves the shell: too many arguments.
+                dirs.exit_status = False
             else:
                 dirs.exit_status = status % 256 == 0
         return dirs.exit_status

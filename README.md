@@ -316,6 +316,17 @@ strings and non-ASCII dollar-quote tags. Benchmark JSONL validation reports
 float overflow even if a duplicate key overwrites the value. The package
 corpus reader reports excessive JSON nesting with the file path and line.
 
+The review 47 fixes supply a here-document to `bash -s` inside a subshell,
+brace group, or `exec`, and leave that body unread when `&&` or `||` skips
+the command. A newline inside a single-quoted opener stays in the delimiter.
+Unambiguous GNU `env` prefixes select `--chdir`, `--unset`, and
+`--split-string`. `--help=` and `--version=` on `env` and `stdbuf` are those
+options with an illegal argument and launch no child. An `env` or `printenv`
+dump behind `nice`, `command`, `nohup`, or `stdbuf` remains a sensitive read.
+One argv word that only starts with `&&` stays positional. Extra `exit`
+arguments still end the child list, and a failing status still selects the
+parent `||` branch.
+
 The corpus still measures TP=40 FP=5 TN=75 FN=0, F1 0.9412.
 
 <details>

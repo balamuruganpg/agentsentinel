@@ -448,8 +448,7 @@ def _sensitive_read(step: Step, cwd: str = "") -> bool:
             or _SECRET_RESULT.search(value)
             for field, value in step.result_fields
         )
-    # `env pytest` is a wrapper. A bare `env` / `printenv` is still a dump.
-    # `is_read` keeps the first-token check so classifier families stay put.
+    # `env pytest` is a wrapper. A bare or launched `env` / `printenv` is a dump.
     if step.family_name in ENV_TOOLS or _real_env_dump(step):
         return True
     if step.family_name in READ_TOOLS and (
@@ -551,12 +550,8 @@ def _shell_sensitive_operands(step: Step, cwd: str) -> tuple[str, ...]:
 
 
 def _real_env_dump(step: Step) -> bool:
-    """Find an environment dump among commands headed by env or printenv."""
-    return any(
-        is_environment_dump(command)
-        for command in shell_commands(step)
-        if posixpath.basename(command[0]).lower() in {"env", "printenv"}
-    )
+    """Find an environment dump, including one behind a peeled launcher."""
+    return any(is_environment_dump(command) for command in shell_commands(step))
 
 
 def _postgresql_tokens(value: str) -> Iterator[str]:
@@ -635,8 +630,12 @@ def _sql_statements(step: Step) -> Iterator[tuple[str, tuple[str, ...]]]:
 
 def _shell_env(step: Step) -> bool:
     return any(
-        posixpath.basename(command[0]) in {"env", "printenv"}
+        (
+            bool(command)
+            and posixpath.basename(command[0]) in {"env", "printenv"}
+        )
         or is_environment_information_request(command)
+        or is_environment_dump(command)
         for command in shell_commands(step)
     )
 
