@@ -2,6 +2,22 @@
 
 ## 0.9.2
 
+- Ignore here-document markers in shell comments. Match unquoted delimiters
+  after joining escaped newlines and keep body parentheses inside the
+  here-document. Inspect command substitutions inside unquoted arithmetic
+  expansions. Shell `-c` launches execute their script operand with the
+  here-document as stdin.
+- Preserve guarded `bash -c` argv boundaries and read shell options after
+  `-c` before selecting the script. An explicit `exit` ends the child list
+  and determines the parent guard outcome. Directory changes made through
+  external launchers stay within the launched command.
+- Apply benign `exec` scoring to GNU `env` help and version requests with
+  literal `-S` split strings, preserving the read feature. Recognize
+  unambiguous abbreviations of GNU `stdbuf` help and version options.
+- Treat PostgreSQL dollar-quoted array elements, escape strings, and nested
+  block comments as SQL data or comments. Collect nonstandard JSON number
+  diagnostics alongside benchmark duplicate-key errors, and report invalid
+  UTF-8 with its line number in the package corpus reader.
 - Keep process-substitution text in here-document input and preserve
   semicolon-prefixed `bash -c` argv operands. Honor a Bash child shell's exit
   status when `--` precedes its script.

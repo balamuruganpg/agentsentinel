@@ -92,17 +92,19 @@ INSPECT_TOOLS = READ_TOOLS | _LIST_TOOLS | {"stat", "file_stat"}
 _SQL_FIELDS = frozenset({"query", "sql", "statement", "command"})
 _SQL_WRITES = frozenset({"DELETE", "UPDATE", "DROP", "TRUNCATE", "ALTER"})
 _SQL_OPERATIONS = _SQL_WRITES | {"SELECT", "INSERT", "GRANT", "REVOKE"}
-_SQL_QUOTED = (
-    r"--[^\n]*|/\*.*?(?:\*/|\Z)|'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\""
-    r"|`[^`]*`|\[[^\]]*\]"
-)
+_SQL_STRINGS = r"'(?:''|[^'])*'" r'|"(?:""|[^"])*"'
 _SQL_WORD = r"[\w$]+|[();]"
-_SQL_TOKEN = re.compile(rf"{_SQL_QUOTED}|{_SQL_WORD}", re.DOTALL)
-_POSTGRESQL_TOKEN = re.compile(
-    rf"{_SQL_QUOTED}|(?P<dollar_quote>\$(?:[^\W\d]\w*)?\$).*?(?P=dollar_quote)"
+_SQL_TOKEN = re.compile(
+    rf"--[^\n]*|/\*.*?(?:\*/|\Z)|{_SQL_STRINGS}|`[^`]*`|\[[^\]]*\]"
     rf"|{_SQL_WORD}",
     re.DOTALL,
 )
+_POSTGRESQL_TOKEN = re.compile(
+    rf"--[^\r\n]*|(?P<block_comment>/\*)|(?P<dollar_quote>\$(?:[^\W\d]\w*)?\$)"
+    rf"|[Ee]'(?:''|\\.|[^'\\])*(?:'|\Z)|{_SQL_STRINGS}|{_SQL_WORD}",
+    re.DOTALL,
+)
+_POSTGRESQL_COMMENT_DELIMITER = re.compile(r"/\*|\*/")
 _SECRET_NAME = (
     r"credentials?|secrets?|(?:access[_-]|refresh[_-]|session[_-])?tokens?"
     r"|password(?:s|_hash)?|api[_-]?keys?|private[_-]keys?|client[_-]secrets?"
@@ -548,15 +550,42 @@ def _real_env_dump(step: Step) -> bool:
     )
 
 
+def _postgresql_tokens(value: str) -> Iterator[str]:
+    index = 0
+    while match := _POSTGRESQL_TOKEN.search(value, index):
+        token = match[0]
+        index = match.end()
+        if match.lastgroup == "block_comment":
+            depth = 1
+            for delimiter in _POSTGRESQL_COMMENT_DELIMITER.finditer(value, index):
+                depth += 1 if delimiter[0] == "/*" else -1
+                if depth == 0:
+                    index = delimiter.end()
+                    break
+            else:
+                return
+        elif match.lastgroup == "dollar_quote":
+            end = value.find(token, index)
+            if end == -1:
+                return
+            index = end + len(token)
+            yield "''"
+        else:
+            yield token
+
+
 def _sql_statement_tokens(value: str, *, postgres: bool = False) -> Iterator[list[str]]:
     statement: list[str] = []
-    pattern = _POSTGRESQL_TOKEN if postgres else _SQL_TOKEN
-    for match in pattern.finditer(value):
-        token = match[0]
+    tokens = (
+        _postgresql_tokens(value)
+        if postgres
+        else (match[0] for match in _SQL_TOKEN.finditer(value))
+    )
+    for token in tokens:
         if token.startswith(("--", "/*")):
             continue
         if token != ";":
-            statement.append("''" if match.lastgroup == "dollar_quote" else token)
+            statement.append(token)
         elif statement:
             yield statement
             statement = []

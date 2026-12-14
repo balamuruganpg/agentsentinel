@@ -349,8 +349,14 @@ def load_corpus(path: str | Path = DEFAULT_CORPUS_PATH) -> list[CorpusRow]:
                     result[key] = value
                 return result
 
+            def parse_constant(token: str, location: str = location) -> float:
+                problems.append(f"{location}: invalid JSON number {token}")
+                return float(token)
+
             try:
-                value: object = json.loads(line, object_pairs_hook=object_pairs)
+                value: object = json.loads(
+                    line, object_pairs_hook=object_pairs, parse_constant=parse_constant
+                )
             except (ValueError, RecursionError) as error:
                 problems.append(f"{location}: invalid JSON ({error})")
                 continue

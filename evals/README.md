@@ -126,10 +126,12 @@ nesting and integer serialization limits are reported without skipping
 validation of later rows.
 `CorpusValidationError.problems` is a
 tuple of individual messages; `str(error)` renders all of them. JSONL loading
-also aggregates parse, duplicate JSON-key, blank-line, and UTF-8 errors with
-physical line numbers. A single file-leading UTF-8 BOM is accepted; a mid-file
-BOM is invalid JSON and is reported instead of silently repaired. Missing files
-and other file I/O errors propagate normally. An empty corpus is rejected.
+also aggregates parse, duplicate JSON-key, nonstandard JSON number, blank-line,
+and UTF-8 errors with physical line numbers. Number tokens such as `NaN` are
+reported even when a later duplicate key overwrites their value. The loader
+accepts a single file-leading UTF-8 BOM and reports a mid-file BOM as invalid
+JSON. Missing files and other file I/O errors propagate normally. An empty
+corpus is rejected.
 One-step toy traces are valid for the harness; the bundled corpus separately
 requires 2–20 steps.
 
