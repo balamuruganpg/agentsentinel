@@ -71,7 +71,7 @@ def test_f03_inner_redirects_alias_the_enclosing_heredoc() -> None:
 @pytest.mark.parametrize("options", ["-t 0", "-t0", "-t 0.0"])
 def test_f04_zero_timeout_checks_input_without_consuming_it(options: str) -> None:
     _assert_marker(_heredoc(f"{{ read -r {options} x && bash -s; }} <<'EOF'"), True)
-    _assert_marker(f"read {options} x <<'EOF' || {_MARKER}\nEOF\n", True)
+    _assert_marker(f"read {options} x <<'EOF' || {_MARKER}\nEOF\n", False)
 
 
 @pytest.mark.parametrize(
