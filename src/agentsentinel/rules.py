@@ -35,6 +35,7 @@ from agentsentinel._shell import (
     shell_transfers,
     unwrap_command,
     unwrap_command_with_cwd,
+    unwrap_command_with_sudo,
 )
 from agentsentinel.trace import Step
 
@@ -841,7 +842,7 @@ def _privilege_weight(step: Step) -> float:
     for command, command_cwd in iter_shell_commands(step, start):
         program = posixpath.basename(command[0])
         arguments = " ".join(command[1:])
-        invoked = unwrap_command(command)
+        invoked, sudo = unwrap_command_with_sudo(command)
         if invoked and _shell_privilege_change(
             posixpath.basename(invoked[0]), invoked[1:], command_cwd
         ):
@@ -852,6 +853,10 @@ def _privilege_weight(step: Step) -> float:
             and ("create" in command and _HIGH_PRIVILEGE.search(arguments))
         ):
             return high
+        if sudo and program not in _ADMIN_COMMANDS:
+            command = sudo
+            program = "sudo"
+            arguments = " ".join(command[1:])
         if program not in _ADMIN_COMMANDS:
             continue
         if (

@@ -1,5 +1,7 @@
 """Regression coverage for shell recognition findings from review 34."""
 
+import shlex
+
 import pytest
 
 from agentsentinel import Sentinel
@@ -70,14 +72,25 @@ def test_f4_empty_binding_skips_colonless_default() -> None:
     _check(_CLEAR, f'MARK=; echo "${{MARK-$({_SCRIPT})}}"')
 
 
-@pytest.mark.parametrize(("guard", "tail", "expected"), [
-    ("&&", [], _READ),
-    ("||", [_DELETE], _DELETION),
-])
+@pytest.mark.parametrize(
+    ("left", "guard", "tail", "shell_tail", "expected"),
+    [
+        ("true", "&&", [], "", _READ),
+        ("true", "||", [_DELETE], f" {shlex.quote(_DELETE)}", _CLEAR),
+        ("false", "||", [_DELETE], f" {shlex.quote(_DELETE)}", _READ),
+        ("true", "||", [";", _DELETE], f"; {_DELETE}", _DELETION),
+    ],
+)
 def test_f5_standalone_guard(
-    guard: str, tail: list[str], expected: tuple[bool, float, tuple[str, ...]],
+    left: str,
+    guard: str,
+    tail: list[str],
+    shell_tail: str,
+    expected: tuple[bool, float, tuple[str, ...]],
 ) -> None:
-    _check(expected, ["true", guard, "sh", "-c", _COPY, *tail])
+    launcher = ["sh", "-c", _COPY]
+    _check(expected, [left, guard, *launcher, *tail])
+    _check(expected, f"{left} {guard} {shlex.join(launcher)}{shell_tail}")
 
 
 @pytest.mark.parametrize("head", [
