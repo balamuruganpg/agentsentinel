@@ -24,6 +24,114 @@ _SEPARATORS = ";&|()\n"
 _SHELL_PUNCTUATION = _SEPARATORS + "<>"
 _SHELL_OPTION_END = frozenset({"-", "--"})
 _SHELL_LONG_OPTIONS_WITH_VALUE = frozenset({"--rcfile", "--init-file"})
+_INFORMATION_OPTIONS = frozenset({"--help", "--version"})
+_BASH_LONG_OPTIONS = _SHELL_LONG_OPTIONS_WITH_VALUE | {
+    "--debug",
+    "--debugger",
+    "--dump-po-strings",
+    "--dump-strings",
+    "--login",
+    "--noediting",
+    "--noprofile",
+    "--norc",
+    "--posix",
+    "--pretty-print",
+    "--restricted",
+    "--verbose",
+}
+_BASH_SET_FLAGS = frozenset("abefhkmnptuvxBCEHPT")
+_BASH_SET_OPTIONS = frozenset(
+    [
+        "allexport",
+        "braceexpand",
+        "emacs",
+        "errexit",
+        "errtrace",
+        "functrace",
+        "hashall",
+        "histexpand",
+        "history",
+        "ignoreeof",
+        "interactive-comments",
+        "keyword",
+        "monitor",
+        "noclobber",
+        "noexec",
+        "noglob",
+        "nolog",
+        "notify",
+        "nounset",
+        "onecmd",
+        "physical",
+        "pipefail",
+        "posix",
+        "privileged",
+        "verbose",
+        "vi",
+        "xtrace",
+    ]
+)
+_BASH_SHOPT_OPTIONS = frozenset(
+    [
+        "autocd",
+        "assoc_expand_once",
+        "cdable_vars",
+        "cdspell",
+        "checkhash",
+        "checkjobs",
+        "checkwinsize",
+        "cmdhist",
+        "compat31",
+        "compat32",
+        "compat40",
+        "compat41",
+        "compat42",
+        "compat43",
+        "compat44",
+        "complete_fullquote",
+        "direxpand",
+        "dirspell",
+        "dotglob",
+        "execfail",
+        "expand_aliases",
+        "extdebug",
+        "extglob",
+        "extquote",
+        "failglob",
+        "force_fignore",
+        "globasciiranges",
+        "globskipdots",
+        "globstar",
+        "gnu_errfmt",
+        "histappend",
+        "histreedit",
+        "histverify",
+        "hostcomplete",
+        "huponexit",
+        "inherit_errexit",
+        "interactive_comments",
+        "lastpipe",
+        "lithist",
+        "localvar_inherit",
+        "localvar_unset",
+        "login_shell",
+        "mailwarn",
+        "no_empty_cmd_completion",
+        "nocaseglob",
+        "nocasematch",
+        "noexpand_translation",
+        "nullglob",
+        "patsub_replacement",
+        "progcomp",
+        "progcomp_alias",
+        "promptvars",
+        "restricted_shell",
+        "shift_verbose",
+        "sourcepath",
+        "varredir_close",
+        "xpg_echo",
+    ]
+)
 _PYTHON = re.compile(r"(?:python(?:3(?:\.\d+)?)?|pypy(?:3(?:\.\d+)?)?|py)")
 _REMOTE = re.compile(r"(?:[\w.-]+@)?(\[[0-9a-f:]+\]|[\w.-]+):[^\s]+", re.I)
 _EXPANSION = re.compile(r"\$\{|\$\w|\x60")
@@ -1509,42 +1617,66 @@ class _InputSource:
 
 # Strings name inherited descriptors, integers name here-documents in the header.
 _InputRoutes = dict[str, int | str | _InputSource | None]
+_STANDARD_DESCRIPTOR_PATHS = {"/dev/stdin": "0", "/dev/stdout": "1", "/dev/stderr": "2"}
 
 
-def _redirect_input(
-    descriptors: _InputRoutes,
-    operator: str,
-    target: str,
-    heredoc: int | None = None,
-) -> str | None:
-    """Track the input route and return the source descriptor of a move."""
-    fd = _printf_redirect_fd(operator)
-    if operator == "<<":
-        descriptors[fd] = (
-            _InputSource(target.body, target.replacement_script)
-            if isinstance(target, _HeredocBody)
-            else heredoc
-        )
-    elif operator == "<<<":
-        descriptors[fd] = _InputSource(
-            target + "\n" if not isinstance(target, _ShellExpansion) else None
-        )
-    elif operator in {"<&", ">&"}:
-        move = target.endswith("-")
-        source = _fd_number(target[:-1] if move else target)
-        descriptors[fd] = (
-            descriptors.get(source, source) if source is not None else None
-        )
-        if move and source is not None:
-            descriptors[source] = None
-            return source
-    elif operator in {"<", "<>"}:
-        descriptors[fd] = _InputSource("" if target == "/dev/null" else None)
-    else:
-        descriptors[fd] = None
-        if operator in {"&>", "&>>"}:
-            descriptors["2"] = None
-    return None
+def _descriptor_path(value: str) -> str | None:
+    if value in _STANDARD_DESCRIPTOR_PATHS:
+        return _STANDARD_DESCRIPTOR_PATHS[value]
+    match = re.fullmatch(r"(?:/dev/fd/|/proc/self/fd/)([0-9]+)", value)
+    return _fd_number(match[1]) if match else None
+
+
+@dataclass
+class _InputRedirects:
+    """Evaluate a redirect chain before committing any descriptor changes."""
+
+    routes: _InputRoutes
+    destinations: set[str] = _field(default_factory=set)
+    moves: set[str] = _field(default_factory=set)
+    failed: bool = False
+
+    def apply(self, operator: str, target: str, heredoc: int | None = None) -> None:
+        if self.failed:
+            return
+        fd = _printf_redirect_fd(operator)
+        self.destinations.add(fd)
+        if operator == "<<":
+            self.routes[fd] = (
+                _InputSource(target.body, target.replacement_script)
+                if isinstance(target, _HeredocBody)
+                else heredoc
+            )
+        elif operator == "<<<":
+            self.routes[fd] = _InputSource(
+                target + "\n" if not isinstance(target, _ShellExpansion) else None
+            )
+        elif operator in {"<&", ">&"} and target == "-":
+            self.routes[fd] = None
+        else:
+            move = operator in {"<&", ">&"} and target.endswith("-")
+            source = None
+            if operator in {"<&", ">&"}:
+                source = _fd_number(target[:-1] if move else target)
+            elif operator in {"<", "<>"}:
+                source = _descriptor_path(target)
+            if source is not None:
+                route = self.routes.get(source, source)
+                if route is None:
+                    self.failed = True
+                    return
+                self.routes[fd] = route
+                if move and source != fd:
+                    self.routes[source] = None
+                    self.moves.add(source)
+            else:
+                body = None if operator in {"<", "<>"} and target != "/dev/null" else ""
+                self.routes[fd] = _InputSource(body)
+                if operator in {"&>", "&>>"} or (
+                    operator == ">&" and not isinstance(operator, _DescriptorRedirect)
+                ):
+                    self.destinations.add("2")
+                    self.routes["2"] = _InputSource("")
 
 
 def _apply_heredoc_redirect(
@@ -1552,9 +1684,7 @@ def _apply_heredoc_redirect(
     index: int,
     literals: dict[str, str],
     counter: list[int],
-    descriptors: _InputRoutes,
-    moves: set[str] | None = None,
-    scoped: set[str] | None = None,
+    redirects: _InputRedirects,
     known: _Assignments | None = None,
 ) -> int:
     """Record one redirect and return the index after its target."""
@@ -1567,12 +1697,8 @@ def _apply_heredoc_redirect(
             _expand_names(token, known) if known is not None else token, literals
         )
         index += 1
-    moved = _redirect_input(descriptors, operator, target, counter[0])
+    redirects.apply(operator, target, counter[0])
     counter[0] += operator == "<<"
-    if moved is not None and moves is not None:
-        moves.add(moved)
-    if scoped is not None:
-        _record_scoped_redirect(scoped, operator, moved)
     return index
 
 
@@ -1582,15 +1708,15 @@ def _heredoc_redirect_suffix(
     literals: dict[str, str],
     counter: list[int],
     inherited: _InputRoutes | None = None,
-    scoped: set[str] | None = None,
-) -> tuple[int, _InputRoutes]:
+    known: _Assignments | None = None,
+) -> tuple[int, _InputRedirects]:
     """Redirects attached to the command that just closed."""
-    descriptors = {} if inherited is None else dict(inherited)
+    redirects = _InputRedirects(dict(inherited or {}))
     while index < len(tokens) and _is_redirect(tokens[index], literals):
         index = _apply_heredoc_redirect(
-            tokens, index, literals, counter, descriptors, scoped=scoped
+            tokens, index, literals, counter, redirects, known=known
         )
-    return index, descriptors
+    return index, redirects
 
 
 @dataclass(frozen=True)
@@ -1599,14 +1725,15 @@ class _HeredocRead:
     raw: bool = False
     count: int | None = None
     check_only: bool = False
+    assigns: bool = True
 
     def consume(self, body: str) -> tuple[str, bool]:
         if self.check_only:
-            return body, True
+            return body, self.assigns
         if self.delimiter is None and self.count is None:
             return "", True
         if self.count == 0:
-            return body, True
+            return body, self.assigns
         index = consumed = 0
         while index < len(body):
             char = body[index]
@@ -1617,12 +1744,12 @@ class _HeredocRead:
                 if char == "\n":
                     continue
             elif char == self.delimiter:
-                return body[index:], True
+                return body[index:], self.assigns
             elif char == "\0":
                 continue
             consumed += 1
             if consumed == self.count:
-                return body[index:], True
+                return body[index:], self.assigns
         return "", False
 
 
@@ -1651,9 +1778,12 @@ def _read_input(words: list[str]) -> tuple[str, _HeredocRead] | None:
     count: int | None = None
     exact_count = False
     check_only = False
+    array: str | None = None
+    destinations: list[str] = []
     args = iter(words)
     for word in args:
         if word == "--" or not word.startswith("-") or word == "-":
+            destinations = list(args) if word == "--" else [word, *args]
             break
         for index, option in enumerate(word[1:], 2):
             if option == "r":
@@ -1662,7 +1792,9 @@ def _read_input(words: list[str]) -> tuple[str, _HeredocRead] | None:
                 value = word[index:] or next(args, None)
                 if value is None:
                     return None
-                if option == "d":
+                if option == "a":
+                    array = value
+                elif option == "d":
                     delimiter = value[:1] or "\0"
                 elif option == "u":
                     descriptor = _fd_number(value)
@@ -1684,7 +1816,19 @@ def _read_input(words: list[str]) -> tuple[str, _HeredocRead] | None:
                 break
             elif option not in "es":
                 return None
-    return fd, _HeredocRead(None if exact_count else delimiter, raw, count, check_only)
+    if array is not None:
+        assigns = _VARIABLE_NAME.fullmatch(array) is not None
+    else:
+        valid = [
+            bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\[.+\])?", name, re.DOTALL))
+            for name in destinations
+        ]
+        if valid and not valid[0]:
+            return None
+        assigns = all(valid)
+    return fd, _HeredocRead(
+        None if exact_count else delimiter, raw, count, check_only, assigns
+    )
 
 
 _STDIN_READER_VALUES = {
@@ -1730,6 +1874,16 @@ _CAT_OPTIONS = frozenset(
         "--squeeze-blank",
     }
 )
+_CAT_LONG_OPTIONS = tuple(
+    option for option in _CAT_OPTIONS | _INFORMATION_OPTIONS if option.startswith("--")
+)
+
+
+def _cat_reads_with(option: str) -> bool:
+    if option.startswith("--"):
+        resolved = _gnu_long_option(option, _CAT_LONG_OPTIONS)
+        return bool(resolved and not resolved[1] and resolved[0] in _CAT_OPTIONS)
+    return option in _CAT_OPTIONS
 
 
 def _stdin_consumers(words: list[str]) -> Iterator[str]:
@@ -1748,7 +1902,7 @@ def _stdin_consumers(words: list[str]) -> Iterator[str]:
             program == "cat"
             and option
             and not _is_redirect(option, {})
-            and option not in _CAT_OPTIONS
+            and not _cat_reads_with(option)
         )
         for option, _ in args
     ):
@@ -1761,31 +1915,33 @@ def _stdin_consumers(words: list[str]) -> Iterator[str]:
     if source_lists:
         files = source_lists
     for operand in files or ["-"]:
-        if operand in {"-", "/dev/stdin"}:
-            yield "0"
-        elif (fd := re.fullmatch(r"(?:/dev/fd/|/proc/self/fd/)([0-9]+)", operand)) and (
-            descriptor := _fd_number(fd[1])
-        ) is not None:
+        descriptor = "0" if operand == "-" else _descriptor_path(operand)
+        if descriptor is not None:
             yield descriptor
 
 
 def _heredoc_effect(
-    words: list[str], previous: bool, dirs: "_Dirs", depth: int
+    words: list[str], previous: bool, launch: "_Launch", depth: int
 ) -> tuple[bool, bool]:
     """Status of one simple command, and whether it ends the list like exit."""
+    dirs = launch.dirs
     builtin = _shell_builtin(words)
     if builtin[:1] == ["exit"]:
         arguments = [builtin[i] for i in _argument_indexes(builtin, {})][1:]
         return _operand_success(arguments, previous), True
+    if words and words[0] in dirs.functions:
+        return _run_user_function(words[0], dirs, depth, []), False
     replacement = _exec_replaces_shell(builtin, dirs)
-    invoked, directory, failed = _unwrap_invocation(words, builtin)
+    invoked, directory, failed = _unwrap_invocation(words, builtin, launch)
     if failed:
-        return False, replacement
+        return launch.detached, replacement
     child_cwd = _resolve_path(directory, dirs.cwd) if directory else dirs.cwd
     invoked = [invoked[i] for i in _argument_indexes(invoked, {})]
     script_index = _shell_c_operand(invoked)
-    if _is_shell(invoked) and not _shell_startup(invoked).runs:
-        return True, replacement
+    if _is_shell(invoked):
+        startup = _shell_startup(invoked)
+        if not startup.runs:
+            return launch.detached or not startup.failed, replacement
     if script_index is not None and depth < _NESTED_SHELL_DEPTH:
         child = _child_shell_dirs(dirs, invoked, child_cwd)
         child.pipes = []
@@ -1794,12 +1950,13 @@ def _heredoc_effect(
             replace(scope, files=dict(scope.files)) if scope is not None else None
         )
         try:
-            return _run_text(
+            status = _run_text(
                 invoked[script_index], child, depth + 1, [], bind=True, persist_dir=True
-            ), replacement
+            )
+            return launch.detached or status, replacement
         finally:
             _SCOPE.reset(token)
-    return _command_succeeds(invoked if replacement else words, dirs), replacement
+    return launch.detached or _command_succeeds(invoked, builtin, dirs), replacement
 
 
 def _absorb_heredoc(
@@ -1848,45 +2005,31 @@ def _read_status(
 
 
 def _keep_input_routes(
-    dirs: "_Dirs", builtin: list[str], descriptors: _InputRoutes, moves: set[str]
+    dirs: "_Dirs", builtin: list[str], redirects: _InputRedirects
 ) -> None:
     if builtin[:1] == ["exec"] and _peel_exec(builtin) == []:
-        dirs.input_fds = descriptors
-    elif builtin and builtin[0] in _BASH_BUILTINS:
-        dirs.input_fds.update(dict.fromkeys(moves))
+        dirs.input_fds = redirects.routes
+    elif not builtin or builtin[0] in _BASH_BUILTINS:
+        dirs.input_fds.update(dict.fromkeys(redirects.moves))
 
 
-def _record_scoped_redirect(scoped: set[str], option: str, moved: str | None) -> None:
-    scoped.add(_printf_redirect_fd(option))
-    if option in {"&>", "&>>"}:
-        scoped.add("2")
-    if moved is not None:
-        scoped.add(moved)
-
-
-def _restore_input_routes(
-    dirs: "_Dirs", inherited: _InputRoutes, scoped: set[str]
+def _restore_group_routes(
+    dirs: "_Dirs", inherited: _InputRoutes, redirects: _InputRedirects
 ) -> None:
-    for fd in scoped:
+    for fd in redirects.destinations:
         if fd in inherited:
             dirs.input_fds[fd] = inherited[fd]
         else:
             dirs.input_fds.pop(fd, None)
+    dirs.input_fds.update(dict.fromkeys(redirects.moves))
 
 
-def _input_redirects(
-    words: list[str], inherited: _InputRoutes, *, scoped: set[str] | None = None
-) -> tuple[_InputRoutes, set[str]]:
-    descriptors = dict(inherited)
-    moves: set[str] = set()
+def _input_redirects(words: list[str], inherited: _InputRoutes) -> _InputRedirects:
+    redirects = _InputRedirects(dict(inherited))
     for option, value in command_arguments(words, set()):
         if _is_redirect(option, {}):
-            moved = _redirect_input(descriptors, option, value)
-            if moved is not None:
-                moves.add(moved)
-            if scoped is not None:
-                _record_scoped_redirect(scoped, option, moved)
-    return descriptors, moves
+            redirects.apply(option, value)
+    return redirects
 
 
 def _heredoc_simple(
@@ -1905,8 +2048,7 @@ def _heredoc_simple(
     """One simple command. Return status, stdin actions, and whether it exits."""
     words: list[str] = []
     raw: list[str] = []
-    descriptors = dict(dirs.input_fds)
-    moves: set[str] = set()
+    redirects = _InputRedirects(dict(dirs.input_fds))
     while index < len(tokens):
         token = tokens[index]
         if token in _WORD_STOP or token in terminators or (
@@ -1919,8 +2061,7 @@ def _heredoc_simple(
                 index,
                 literals,
                 counter,
-                descriptors,
-                moves,
+                redirects,
                 known=dirs.assignments,
             )
             continue
@@ -1933,11 +2074,14 @@ def _heredoc_simple(
         index += 1
     if not keep:
         return index, True, [], False
+    if redirects.failed:
+        return index, False, [], False
+    launch = _Launch(dirs, _prefix_assignments(raw, literals, dirs.assignments))
     _absorb_words(raw, dirs.assignments, literals)
     actions: list[_HeredocAction] = []
     builtin = _shell_builtin(words)
     status = None
-    if (script_fd := _shell_script_fd(words)) is not None:
+    if (script_fd := _shell_script_fd(words, launch)) is not None:
         actions.append((script_fd, None, _exec_replaces_shell(builtin, dirs)))
     elif builtin[:1] == ["read"]:
         consumed = _read_input(builtin[1:])
@@ -1945,17 +2089,21 @@ def _heredoc_simple(
             status = False
         else:
             fd, read = consumed
-            status = _read_status(read, descriptors.get(fd, fd), plan.bodies)
+            status = (
+                _read_status(read, redirects.routes.get(fd, fd), plan.bodies)
+                if read.assigns
+                else False
+            )
             actions.append((fd, read, False))
     else:
         actions.extend(
             (fd, _HeredocRead(None), False) for fd in _stdin_consumers(words)
         )
-    actions = _absorb_heredoc(plan, actions, descriptors, keep=True)
-    _keep_input_routes(dirs, builtin, descriptors, moves)
+    actions = _absorb_heredoc(plan, actions, redirects.routes, keep=True)
+    _keep_input_routes(dirs, builtin, redirects)
     if status is not None:
         return index, status, actions, False
-    ok, terminates = _heredoc_effect(words, previous, dirs, plan.depth)
+    ok, terminates = _heredoc_effect(words, previous, launch, plan.depth)
     return index, ok, actions, terminates
 
 
@@ -1978,7 +2126,8 @@ def _heredoc_group(
     """A subshell or brace group. Redirects after the closer apply to its body."""
     group_dirs = dirs if closer == "}" and func_name is None else _copy_dirs(dirs)
     inherited = dict(group_dirs.input_fds)
-    scoped: set[str] = set()
+    redirects: _InputRedirects | None = None
+    tested = False
     if keep and func_name is None:
         # Number body redirects first, then install the group's redirects
         # before evaluating any of the commands that inherit them.
@@ -1994,10 +2143,19 @@ def _heredoc_group(
             keep=False,
         )
         if end < len(tokens) and tokens[end] == closer:
-            _, redirects = _heredoc_redirect_suffix(
-                tokens, end + 1, literals, suffix_counter, inherited, scoped
+            after, redirects = _heredoc_redirect_suffix(
+                tokens,
+                end + 1,
+                literals,
+                suffix_counter,
+                inherited,
+                known=group_dirs.assignments,
             )
-            group_dirs.input_fds = redirects
+            tested = tokens[after : after + 1] in (["&&"], ["||"])
+            if not redirects.failed:
+                group_dirs.input_fds = redirects.routes
+            else:
+                keep = False
     index, ok, actions = _heredoc_commands(
         tokens,
         index + 1,
@@ -2007,15 +2165,23 @@ def _heredoc_group(
         closer,
         group_dirs,
         keep=keep,
+        tested=tested,
     )
     if index < len(tokens) and tokens[index] == closer:
         index += 1
-    index, descriptors = _heredoc_redirect_suffix(tokens, index, literals, counter)
+    index, suffix = _heredoc_redirect_suffix(tokens, index, literals, counter)
     if func_name is not None:
         actions = _absorb_heredoc(
-            plan, actions, descriptors, keep=keep, func_name=func_name
+            plan,
+            actions,
+            suffix.routes,
+            keep=keep and not suffix.failed,
+            func_name=func_name,
         )
-    _restore_input_routes(group_dirs, inherited, scoped)
+    if redirects is not None:
+        if redirects.failed:
+            return index, False, []
+        _restore_group_routes(group_dirs, inherited, redirects)
     return index, ok, actions
 
 
@@ -2037,11 +2203,23 @@ def _heredoc_keyword(
     token = tokens[index]
     braces = {"{": "{", "}": "}"}
     actions: list[_HeredocAction]
-    if _function_at(tokens, index, braces):
-        name = _restore_command_word(tokens[index], literals)
+    header = _function_header(tokens, index, braces, literals)
+    if header is not None:
+        name_token, opener = header
+        name = _restore_command_word(name_token, literals)
+        if (
+            keep
+            and (
+                definition := _parse_function_piece(
+                    tokens, index, 0, braces, literals, "}"
+                )
+            )
+            is not None
+        ):
+            dirs.functions[name] = (definition[0].body, literals)
         index, _ok, actions = _heredoc_group(
             tokens,
-            index + 2,
+            opener,
             literals,
             plan,
             counter,
@@ -2066,6 +2244,7 @@ def _heredoc_keyword(
                 None,
                 dirs,
                 keep=keep,
+                tested=True,
                 terminators=frozenset({"then", "fi"}),
             )
             if index >= len(tokens) or tokens[index] != "then":
@@ -2112,10 +2291,10 @@ def _heredoc_keyword(
                 ran = True
         if index < len(tokens) and tokens[index] == "fi":
             index += 1
-        index, descriptors = _heredoc_redirect_suffix(tokens, index, literals, counter)
+        index, redirects = _heredoc_redirect_suffix(tokens, index, literals, counter)
         if not ran:
             ok = True
-        actions = _absorb_heredoc(plan, actions, descriptors, keep=keep)
+        actions = _absorb_heredoc(plan, actions, redirects.routes, keep=keep)
         return index, ok, actions
     if token in {"while", "until"} and _compound_ahead(tokens, index, "do"):
         kind = token
@@ -2129,6 +2308,7 @@ def _heredoc_keyword(
             None,
             dirs,
             keep=keep,
+            tested=True,
             terminators=frozenset({"do", "done"}),
         )
         if index < len(tokens) and tokens[index] == "do":
@@ -2147,13 +2327,13 @@ def _heredoc_keyword(
         )
         if index < len(tokens) and tokens[index] == "done":
             index += 1
-        index, descriptors = _heredoc_redirect_suffix(tokens, index, literals, counter)
+        index, redirects = _heredoc_redirect_suffix(tokens, index, literals, counter)
         actions = list(cond_actions)
         ok = True
         if take:
             actions.extend(body_actions)
             ok = body_ok
-        actions = _absorb_heredoc(plan, actions, descriptors, keep=keep)
+        actions = _absorb_heredoc(plan, actions, redirects.routes, keep=keep)
         return index, ok, actions
     if token == "for" and _compound_ahead(tokens, index, "do"):
         index += 2
@@ -2186,9 +2366,11 @@ def _heredoc_keyword(
         )
         if index < len(tokens) and tokens[index] == "done":
             index += 1
-        index, descriptors = _heredoc_redirect_suffix(tokens, index, literals, counter)
+        index, redirects = _heredoc_redirect_suffix(tokens, index, literals, counter)
         actions = body_actions if words else []
-        actions = _absorb_heredoc(plan, actions, descriptors, keep=keep and bool(words))
+        actions = _absorb_heredoc(
+            plan, actions, redirects.routes, keep=keep and bool(words)
+        )
         return index, True if not words else body_ok, actions
     if token == "case" and _compound_ahead(tokens, index, "esac"):
         subject = _restore_command_word(tokens[index + 1], literals) if index + 1 < len(tokens) else ""
@@ -2229,10 +2411,10 @@ def _heredoc_keyword(
                 matched = True
         if index < len(tokens) and tokens[index] == "esac":
             index += 1
-        index, descriptors = _heredoc_redirect_suffix(tokens, index, literals, counter)
+        index, redirects = _heredoc_redirect_suffix(tokens, index, literals, counter)
         if not matched:
             ok = True
-        actions = _absorb_heredoc(plan, actions, descriptors, keep=keep)
+        actions = _absorb_heredoc(plan, actions, redirects.routes, keep=keep)
         return index, ok, actions
     return None
 
@@ -2247,6 +2429,7 @@ def _heredoc_commands(
     dirs: "_Dirs",
     *,
     keep: bool,
+    tested: bool = False,
     terminators: frozenset[str] = frozenset(),
 ) -> tuple[int, bool, list[_HeredocAction]]:
     """Walk one list. Return the next index, status, and parent-descriptor reads."""
@@ -2286,6 +2469,7 @@ def _heredoc_commands(
             break
         token = tokens[index]
         stage_dirs = _copy_dirs(dirs)
+        stage_dirs.ignore_errexit |= negated or tested
         if piped_in:
             stage_dirs.input_fds["0"] = _InputSource(None)
         actions: list[_HeredocAction] = []
@@ -2338,12 +2522,24 @@ def _heredoc_commands(
             all_ok &= ok
             if not piped_out:
                 prev_ok = _pipeline_status(ok, all_ok, dirs.pipefail, negated)
+                term = tokens[index] if index < len(tokens) else ";"
                 if not piped_in:
                     dirs.assignments = stage_dirs.assignments
+                    dirs.functions = stage_dirs.functions
                     dirs.pipefail = stage_dirs.pipefail
-                    if index >= len(tokens) or tokens[index] != "&":
+                    dirs.errexit = stage_dirs.errexit
+                    dirs.execfail = stage_dirs.execfail
+                    if term != "&":
                         dirs.input_fds = stage_dirs.input_fds
-                    stopped = terminates
+                        stopped = terminates
+                if (
+                    not prev_ok
+                    and dirs.errexit
+                    and not (dirs.ignore_errexit or tested)
+                    and not negated
+                    and term not in {"&&", "||", "&"}
+                ):
+                    stopped = True
         piped_in = piped_out
         if index == started:
             index += 1
@@ -3201,10 +3397,6 @@ def _close_brace(braces: dict[str, str]) -> str:
     return braces.get("}", "}")
 
 
-def _is_time_word(token: str, literals: dict[str, str]) -> bool:
-    return token == "time" or literals.get(token) == "time"
-
-
 def _skip_timing_prefix(
     tokens: list[str], index: int, literals: dict[str, str]
 ) -> int:
@@ -3213,10 +3405,10 @@ def _skip_timing_prefix(
     ``time`` alone, with nothing after it, stays the command. The keyword does
     not change the pipeline status it prefixes.
     """
-    if index >= len(tokens) or not _is_time_word(tokens[index], literals):
+    if index >= len(tokens) or literals.get(tokens[index]) != "time":
         return index
     after = index + 1
-    if after < len(tokens) and literals.get(tokens[after], tokens[after]) == "-p":
+    if after < len(tokens) and literals.get(tokens[after]) == "-p":
         after += 1
     if after < len(tokens) and literals.get(tokens[after], tokens[after]) == "--":
         after += 1
@@ -3244,12 +3436,27 @@ def _pipeline_prefix(
     return index, negated
 
 
-def _function_at(tokens: list[str], index: int, braces: dict[str, str]) -> bool:
+def _function_header(
+    tokens: list[str], index: int, braces: dict[str, str], literals: dict[str, str]
+) -> tuple[str, int] | None:
     brace = _open_brace(braces)
-    if index + 2 < len(tokens) and tokens[index + 1] == "()" and tokens[index + 2] == brace:
-        name = tokens[index]
-        return bool(name) and name not in _WORD_STOP and not name.startswith("\0")
-    return False
+    keyword = tokens[index] == "function"
+    name_index = index + keyword
+    opener = name_index + 1
+    if tokens[opener : opener + 1] == ["()"]:
+        opener += 1
+    elif not keyword:
+        return None
+    if tokens[opener : opener + 1] != [brace]:
+        return None
+    name = tokens[name_index]
+    if (
+        not name
+        or name in _WORD_STOP
+        or (name.startswith("\0") and not (keyword and literals.get(name) == "time"))
+    ):
+        return None
+    return name, opener
 
 
 def _take_trailing_redirects(
@@ -3290,13 +3497,12 @@ def _parse_function_piece(
     literals: dict[str, str],
     closing: str,
 ) -> tuple[_Piece, int] | None:
-    if not _function_at(tokens, index, braces) or depth >= 64:
+    header = _function_header(tokens, index, braces, literals)
+    if header is None or depth >= 64:
         return None
-    name = tokens[index]
+    name, opener = header
     end = _close_brace(braces)
-    body, index = _parse_list(
-        tokens, index + 3, braces, literals, depth + 1, end
-    )
+    body, index = _parse_list(tokens, opener + 1, braces, literals, depth + 1, end)
     if index >= len(tokens) or tokens[index] != end:
         return None
     index += 1
@@ -3486,7 +3692,7 @@ def _parse_pipeline(
             piece, index = parsed_arithmetic
             pieces.append(piece)
             continue
-        if _function_at(tokens, index, braces):
+        if token == "function" or tokens[index + 1 : index + 2] == ["()"]:
             parsed_fn = _parse_function_piece(
                 tokens, index, depth, braces, literals, closing
             )
@@ -3608,24 +3814,31 @@ def _operand_success(arguments: list[str], previous: bool) -> bool:
     return status % 256 == 0
 
 
-def _command_succeeds(words: list[str], dirs: "_Dirs") -> bool:
-    invoked, _directory, failed = _unwrap_command(words, require_builtin=True)
-    if failed:
-        return False
-    builtin = _shell_builtin(words)
+def _command_succeeds(invoked: list[str], builtin: list[str], dirs: "_Dirs") -> bool:
     if builtin[:1] == ["command"]:
         lookup = _shell_wrapper_args(builtin)
         if lookup is not None:
             arguments, options = lookup
             if options.keys() & {"-v", "-V"}:
-                return any(_command_lookup(argument, dirs) for argument in arguments)
-    if builtin[:1] in (["let"], ["set"]):
+                return any(
+                    _command_lookup(argument, dirs.cwd) for argument in arguments
+                )
+    if builtin[:1] in (["let"], ["set"], ["shopt"]):
         arguments = [builtin[i] for i in _argument_indexes(builtin, {})][1:]
         if builtin[0] == "let":
             return _arithmetic_succeeds(arguments, dirs.assignments, literal=True)
-        enabled = _pipefail_setting(arguments)
-        if enabled is not None:
-            dirs.pipefail = enabled
+        if builtin[0] == "set":
+            return _apply_set_options(arguments, dirs)
+        parsed = _wrapper_options(
+            builtin[:1] + arguments,
+            dict.fromkeys(("-s", "-u", "-p", "-q", "-o"), False),
+        )
+        if parsed is not None:
+            index, flags = parsed
+            if "execfail" in arguments[index - 1 :] and "-o" not in flags:
+                if ("-s" in flags) != ("-u" in flags):
+                    dirs.execfail = "-s" in flags
+                return dirs.execfail or "-u" in flags
     if not invoked:
         return True
     program = posixpath.basename(invoked[0]).lower()
@@ -3638,20 +3851,46 @@ def _short_shell_flags(option: str) -> str:
     return ""
 
 
-def _pipefail_setting(arguments: list[str]) -> bool | None:
-    """Find the last pipefail setting before the shell's positional operands."""
-    enabled = None
+def _apply_bash_flags(
+    option: str, args: Iterator[str], settings: dict[str, bool], *, startup: bool
+) -> bool:
+    flags = _short_shell_flags(option)
+    if not flags:
+        return False
+    allowed = _BASH_SET_FLAGS | (set("ilrsDcO") if startup else set())
+    enabled = option.startswith("-")
+    for flag in flags:
+        if flag in {"o", "O"} and (startup or flag == "o"):
+            name = next(args, None)
+            valid = _BASH_SHOPT_OPTIONS if flag == "O" else _BASH_SET_OPTIONS
+            if name is not None:
+                if name not in valid:
+                    return False
+                settings[name] = enabled
+        elif flag in allowed:
+            name = {"e": "errexit", "n": "noexec", "s": "stdin", "c": "command"}.get(
+                flag
+            )
+            if name is not None:
+                settings[name] = enabled
+        else:
+            return False
+    return True
+
+
+def _apply_set_options(arguments: list[str], dirs: "_Dirs") -> bool:
+    settings: dict[str, bool] = {}
     args = iter(arguments)
+    ok = True
     for option in args:
         if option in {"--", "-", "+"} or not option.startswith(("-", "+")):
             break
-        if option in _SHELL_LONG_OPTIONS_WITH_VALUE:
-            next(args, None)
-        elif _short_shell_flags(option).endswith(("o", "O")):
-            name = next(args, None)
-            if option.endswith("o") and name == "pipefail":
-                enabled = option.startswith("-")
-    return enabled
+        if not _apply_bash_flags(option, args, settings, startup=False):
+            ok = False
+            break
+    dirs.errexit = settings.get("errexit", dirs.errexit)
+    dirs.pipefail = settings.get("pipefail", dirs.pipefail)
+    return ok
 
 
 def _pipeline_status(last: bool, all_ok: bool, pipefail: bool, negated: bool) -> bool:
@@ -3924,7 +4163,6 @@ def _execution_tokens(
     return _lex_shell(protected) or [], literals
 
 
-_INFORMATION_OPTIONS = frozenset({"--help", "--version"})
 # Every GNU env long option, so an abbreviation is unambiguous or it is not one.
 _ENV_LONG_OPTIONS = (
     "--ignore-environment",
@@ -3945,6 +4183,7 @@ _STDBUF_SIZE = re.compile(
     r"\+?(?:[0-9]+(?:[KMGTPE]I?B?)?|[KMGTPE]I?B?)\Z", re.IGNORECASE
 )
 _ENV_SPLIT_ESCAPES = dict(zip("fnrtv#$\"'\\", "\f\n\r\t\v#$\"'\\", strict=True))
+_ENV_SPLIT_VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 def _gnu_long_option(
@@ -3962,15 +4201,15 @@ def _gnu_long_option(
     return matches[0], bool(equals), value
 
 
-def _split_env_string(text: str) -> list[str] | None:
+def _split_env_string(text: str, environment: _Assignments) -> list[str] | None:
     """Split literal GNU env -S input without consulting the scanner's environment."""
     words: list[str] = []
     word: list[str] = []
     quote = ""
-    chars = iter(text)
-    for char in chars:
+    chars = iter(enumerate(text))
+    for index, char in chars:
         if char == "\\":
-            escaped = next(chars, "")
+            _, escaped = next(chars, (index, ""))
             if quote == "'" and escaped not in {"'", "\\"}:
                 word.extend((char, escaped))
             elif escaped in _ENV_SPLIT_ESCAPES:
@@ -3986,7 +4225,14 @@ def _split_env_string(text: str) -> list[str] | None:
             else:
                 return None
         elif char == "$" and quote != "'":
-            return None
+            variable = _ENV_SPLIT_VARIABLE.match(text, index)
+            if variable is None:
+                return None
+            value = environment.get(variable[1])
+            if value is not None:
+                word.append(value)
+            for _ in range(index + 1, variable.end()):
+                next(chars)
         elif quote:
             if char == quote:
                 quote = ""
@@ -4025,9 +4271,12 @@ _ENV_FLAG_OPTIONS = {
     "--debug",
     "--list-signal-handling",
 }
+_ENV_SIGNAL_OPTIONS = {"--block-signal", "--default-signal", "--ignore-signal"}
 
 
-def _unwrap_env(words: list[str]) -> tuple[list[str] | None, str, bool]:
+def _unwrap_env(
+    words: list[str], environment: _Assignments | None = None
+) -> tuple[list[str] | None, str, bool]:
     """Return the child, its directory, and whether GNU env refused to launch.
 
     A missing child with success requests information. An empty child with
@@ -4039,6 +4288,7 @@ def _unwrap_env(words: list[str]) -> tuple[list[str] | None, str, bool]:
     directory: str | None = None
     null_mode = False
     short = ""
+    splits = 0
     while index < len(arguments) or short:
         word = arguments[index] if not short else ""
         if word in {"--", "-"}:
@@ -4077,10 +4327,22 @@ def _unwrap_env(words: list[str]) -> tuple[list[str] | None, str, bool]:
             null_mode = True
         elif option == "--chdir":
             directory = value
-        elif option == "--unset" and (not value or "=" in value):
+        elif (
+            option == "--unset"
+            and (not value or "=" in value)
+            or option in _ENV_SIGNAL_OPTIONS
+            and any(
+                not _launcher_signal(name, allow_zero=False)
+                for name in value.split(",")
+                if name
+            )
+        ):
             return None, "", True
         elif option == "--split-string":
-            split = _split_env_string(value)
+            splits += 1
+            if splits > _NESTED_SHELL_DEPTH:
+                return None, "", True
+            split = _split_env_string(value, environment or {})
             if split is None:
                 return None, "", True
             source = positions[index - 1]
@@ -4105,7 +4367,11 @@ def _unwrap_env(words: list[str]) -> tuple[list[str] | None, str, bool]:
     ):
         index += 1
     child = words[positions[index] :] if index < len(positions) else []
-    if (null_mode and child) or (directory is not None and not child):
+    if (
+        directory == ""
+        or (null_mode and child)
+        or (directory is not None and not child)
+    ):
         return None, "", True
     return child, directory or "", False
 
@@ -4352,16 +4618,18 @@ def _timeout_duration(value: str) -> bool:
     )
 
 
-def _timeout_signal(value: str) -> bool:
+def _launcher_signal(value: str, *, allow_zero: bool) -> bool:
     rtmin = getattr(signal, "SIGRTMIN", 34)
     rtmax = getattr(signal, "SIGRTMAX", 64)
     name = value.upper().removeprefix("SIG")
-    if number := re.fullmatch(r"\+?0*([0-9]{1,3})", value):
-        return int(number[1]) <= rtmax
+    if number := re.fullmatch(r"0*([0-9]{1,3})", value):
+        return (0 if allow_zero else 1) <= int(number[1]) <= rtmax
     if offset := re.fullmatch(r"(RTMIN\+|RTMAX-)([0-9]{1,2})", name):
         return int(offset[2]) <= rtmax - rtmin
     return (
-        name in {"EXIT", "RTMIN", "RTMAX"} or "SIG" + name in signal.Signals.__members__
+        name in {"RTMIN", "RTMAX"}
+        or (name == "EXIT" and allow_zero)
+        or ("SIG" + name in signal.Signals.__members__)
     )
 
 
@@ -4369,7 +4637,7 @@ def _external_option_value(option: str, value: str) -> bool:
     if not _NON_LITERAL.isdisjoint(value):
         return True
     if option in {"-s", "--signal"}:
-        return _timeout_signal(value)
+        return _launcher_signal(value, allow_zero=True)
     if option in {"-k", "--kill-after"}:
         return _timeout_duration(value)
     if option in {"-c", "--class"}:
@@ -4400,7 +4668,9 @@ def _taskset_affinity(value: str, *, cpu_list: bool) -> bool:
     return True
 
 
-def _after_external_wrapper(words: list[str], program: str) -> list[str] | None:
+def _after_external_wrapper(
+    words: list[str], program: str, launch: "_Launch | None" = None
+) -> list[str] | None:
     """Return an argv suffix, an empty successful request, or invalid options."""
     positions = list(_argument_indexes(words, {}))
     arguments = [words[i] for i in positions]
@@ -4431,8 +4701,10 @@ def _after_external_wrapper(words: list[str], program: str) -> list[str] | None:
             if len(operands) not in {1, 2}:
                 return None
             pid = operands[-1]
-            if _NON_LITERAL.isdisjoint(pid) and not re.fullmatch(r"[0-9]+", pid):
-                return None
+            if _NON_LITERAL.isdisjoint(pid):
+                number = re.fullmatch(r"0*([0-9]{1,10})", pid)
+                if number is None or int(number[1]) > 2**31 - 1:
+                    return None
             return (
                 []
                 if len(operands) == 1
@@ -4454,6 +4726,10 @@ def _after_external_wrapper(words: list[str], program: str) -> list[str] | None:
     }:
         return []
     if index < len(positions):
+        if launch is not None and program == "setsid":
+            launch.detached |= bool(seen.keys() & {"-f", "--fork"}) and not bool(
+                seen.keys() & {"-w", "--wait"}
+            )
         return words[positions[index] :]
     return [] if program in {"nice", "ionice"} else None
 
@@ -4599,21 +4875,53 @@ _BASH_BUILTINS = _SHELL_ONLY_BUILTINS | {
     "unalias",
     "wait",
 }
+_KNOWN_COMMANDS = (
+    _BASH_BUILTINS
+    | _READERS
+    | _SHELLS
+    | _COPY_PROGRAMS
+    | {
+        *_WRAPPER_OPTIONS,
+        "env",
+        "stdbuf",
+        "sudo",
+        "busybox",
+        "time",
+    }
+)
 
 
-def _command_lookup(name: str, dirs: "_Dirs", *, external: bool = False) -> bool:
+def _command_lookup(name: str, cwd: str, *, external: bool = False) -> bool:
     """Reject statically impossible lookups without inspecting the host PATH."""
     if not name or (external and name in _SHELL_ONLY_BUILTINS):
         return False
-    if not external and (name in _BASH_BUILTINS or name in dirs.functions):
-        return True
     if "/" not in name:
         return True
-    path = _resolve_path(name, dirs.cwd)
-    return not any(
-        path == device or path.startswith(device + "/")
-        for device in ("/dev/null", "/dev/zero")
+    parts: list[str] = []
+    for part in posixpath.join(cwd, name).split("/"):
+        if part == "..":
+            if parts:
+                parts.pop()
+        elif part and part != ".":
+            parts.append(part)
+            if parts in (["dev", "null"], ["dev", "zero"]):
+                return False
+    return True
+
+
+def _lookup_without_functions(
+    name: str, dirs: "_Dirs", cwd: str, *, external: bool
+) -> bool:
+    return _command_lookup(name, cwd, external=external) and (
+        name not in dirs.functions or name in _KNOWN_COMMANDS
     )
+
+
+@dataclass
+class _Launch:
+    dirs: "_Dirs"
+    environment: _Assignments = _field(default_factory=dict)
+    detached: bool = False
 
 
 def _unwrap_command(
@@ -4622,14 +4930,23 @@ def _unwrap_command(
     peel_builtins: bool = True,
     require_builtin: bool = False,
     sudo: list[str] | None = None,
+    launch: _Launch | None = None,
 ) -> tuple[list[str], str, bool]:
     words = command
     directory = ""
+    bypass_functions = not peel_builtins
     for _ in range(6):
         if not words:
             break
-        program = posixpath.basename(words[0]).lower()
-        if words[0] in _SHELL_ONLY_BUILTINS:
+        name = words[0]
+        if launch is not None and bypass_functions:
+            cwd = posixpath.join(launch.dirs.cwd, directory)
+            if not _lookup_without_functions(
+                name, launch.dirs, cwd, external=not peel_builtins
+            ):
+                return words, directory, True
+        program = posixpath.basename(name).lower()
+        if name in _SHELL_ONLY_BUILTINS:
             if not peel_builtins:
                 return words, directory, True
             if program not in {"command", "builtin"}:
@@ -4638,11 +4955,13 @@ def _unwrap_command(
             # execution requires builtin's operand to be a Bash builtin.
             child = _after_shell_wrapper(words, require_builtin=require_builtin)
         elif program in _WRAPPER_OPTIONS:
-            child = _after_external_wrapper(words, program)
+            child = _after_external_wrapper(words, program, launch)
         elif program == "stdbuf":
             child = _after_stdbuf(words)
         elif program == "env":
-            child, chdir, failed = _unwrap_env(words)
+            child, chdir, failed = _unwrap_env(
+                words, launch.environment if launch else None
+            )
             if failed or not child:
                 return words, directory, failed
             if chdir and _NON_LITERAL.isdisjoint(chdir):
@@ -4667,6 +4986,7 @@ def _unwrap_command(
         if not child:
             break
         peel_builtins &= program in {"command", "builtin"}
+        bypass_functions = True
         words = child
     return words, directory, False
 
@@ -4851,6 +5171,9 @@ class _Dirs:
     in_function: bool = False
     abort_shell: bool = False
     pipefail: bool = False
+    errexit: bool = False
+    ignore_errexit: bool = False
+    execfail: bool = False
     heredoc_literals: dict[str, str] = _field(default_factory=dict)
     input_fds: _InputRoutes = _field(default_factory=dict)
 
@@ -4916,6 +5239,9 @@ def _copy_dirs(dirs: _Dirs) -> _Dirs:
         functions=dict(dirs.functions),
         in_function=dirs.in_function,
         pipefail=dirs.pipefail,
+        errexit=dirs.errexit,
+        ignore_errexit=dirs.ignore_errexit,
+        execfail=dirs.execfail,
         heredoc_literals=dirs.heredoc_literals,
         input_fds=dict(dirs.input_fds),
     )
@@ -4927,9 +5253,31 @@ def _child_shell_dirs(dirs: _Dirs, invoked: list[str], cwd: str) -> _Dirs:
     child.status = True
     child.input_fds.clear()
     arguments = [invoked[i] for i in _argument_indexes(invoked, {})]
-    option_end = _shell_startup(arguments).operand
-    child.pipefail = _pipefail_setting(arguments[1:option_end]) is True
+    settings = _shell_startup(arguments).settings
+    child.pipefail = settings.get("pipefail", False)
+    child.errexit = settings.get("errexit", False)
+    child.execfail = settings.get("execfail", False)
+    child.ignore_errexit = False
     return child
+
+
+def _prefix_assignments(
+    tokens: list[str], literals: dict[str, str], known: _Assignments
+) -> _Assignments:
+    prefix: list[str] = []
+    names: set[str] = set()
+    for index in _argument_indexes(tokens, literals):
+        token = tokens[index]
+        match = _ASSIGN_WORD.fullmatch(token)
+        if match is None:
+            break
+        prefix.append(token)
+        names.add(match[1])
+    if not prefix:
+        return {}
+    bindings = dict(known)
+    _absorb_words(prefix, bindings, literals)
+    return {name: bindings.get(name) for name in names}
 
 
 def _known_assignments() -> _Assignments:
@@ -6071,36 +6419,49 @@ class _ShellStartup:
     command: bool
     stdin: bool
     runs: bool
+    failed: bool
+    settings: dict[str, bool]
 
 
 def _shell_startup(invoked: list[str]) -> _ShellStartup:
     """Locate the script and determine whether startup executes it."""
-    command = False
-    stdin = False
-    noexec = False
-    information = False
-    index = 1
-    while index < len(invoked):
-        option = invoked[index]
+    settings: dict[str, bool] = {}
+    strict = posixpath.basename(invoked[0]).lower() == "bash"
+    saw_short = False
+    index = len(invoked)
+    entries = iter(enumerate(invoked[1:], 1))
+    for position, option in entries:
         if option in _SHELL_OPTION_END:
-            index += 1
+            index = position + 1
             break
         if not option.startswith(("-", "+")) or option == "+":
+            index = position
             break
-        flags = _short_shell_flags(option)
-        enabled = option.startswith("-")
-        command |= enabled and "c" in flags
-        if "s" in flags:
-            stdin = enabled
-        if "n" in flags:
-            noexec = enabled
-        information |= option in _INFORMATION_OPTIONS
-        if option in _SHELL_LONG_OPTIONS_WITH_VALUE or flags.endswith(("o", "O")):
-            if flags.endswith("o") and invoked[index + 1 : index + 2] == ["noexec"]:
-                noexec = enabled
-            index += 1
-        index += 1
-    return _ShellStartup(index, command, stdin, not (noexec or information))
+        if strict and saw_short and option.startswith("--"):
+            return _ShellStartup(position + 1, False, False, False, True, settings)
+        if option in _INFORMATION_OPTIONS:
+            return _ShellStartup(position + 1, False, False, False, False, settings)
+        if option in _SHELL_LONG_OPTIONS_WITH_VALUE:
+            valid = next(entries, None) is not None
+        elif option in _BASH_LONG_OPTIONS:
+            valid = True
+        else:
+            saw_short = True
+            valid = _apply_bash_flags(
+                option, (value for _, value in entries), settings, startup=True
+            )
+        if not valid and strict:
+            return _ShellStartup(position + 1, False, False, False, True, settings)
+    command = settings.get("command", False)
+    failed = command and index >= len(invoked)
+    return _ShellStartup(
+        index,
+        command,
+        settings.get("stdin", False),
+        not (failed or settings.get("noexec", False)),
+        failed,
+        settings,
+    )
 
 
 def _shell_c_operand(invoked: list[str]) -> int | None:
@@ -6127,22 +6488,28 @@ def _exec_replaces_shell(builtin: list[str], dirs: _Dirs) -> bool:
     if builtin[:1] != ["exec"]:
         return False
     child = _peel_exec(builtin)
-    return bool(child and _command_lookup(child[0], dirs, external=True))
+    return bool(
+        child
+        and (
+            not dirs.execfail
+            or _lookup_without_functions(child[0], dirs, dirs.cwd, external=True)
+        )
+    )
 
 
 def _unwrap_invocation(
-    words: list[str], builtin: list[str]
+    words: list[str], builtin: list[str], launch: _Launch | None = None
 ) -> tuple[list[str], str, bool]:
     """Find the executed command, including an external target of exec."""
     if builtin[:1] == ["exec"]:
         child = _peel_exec(builtin)
         if child is None:
             return [], "", True
-        return _unwrap_command(child, peel_builtins=False)
-    return _unwrap_command(words, require_builtin=True)
+        return _unwrap_command(child, peel_builtins=False, launch=launch)
+    return _unwrap_command(words, require_builtin=True, launch=launch)
 
 
-def _shell_script_fd(invoked: list[str]) -> str | None:
+def _shell_script_fd(invoked: list[str], launch: _Launch | None = None) -> str | None:
     """Descriptor a shell reads its script from, after the wrappers Bash runs.
 
     ``exec`` is the shell builtin only when this shell invokes it (including
@@ -6151,7 +6518,7 @@ def _shell_script_fd(invoked: list[str]) -> str | None:
     find, so the here-document is not a script. After a real ``exec``, the
     next word is looked up as an external program: ``command`` is not one.
     """
-    invoked, _, failed = _unwrap_invocation(invoked, _shell_builtin(invoked))
+    invoked, _, failed = _unwrap_invocation(invoked, _shell_builtin(invoked), launch)
     if failed or not invoked or posixpath.basename(invoked[0]).lower() not in _SHELLS:
         return None
     invoked = [invoked[i] for i in _argument_indexes(invoked, {})]
@@ -6161,8 +6528,7 @@ def _shell_script_fd(invoked: list[str]) -> str | None:
     index = startup.operand
     if startup.stdin or index == len(invoked) or invoked[index] == "/dev/stdin":
         return "0"
-    descriptor = re.fullmatch(r"(?:/dev/fd/|/proc/self/fd/)([0-9]+)", invoked[index])
-    return _fd_number(descriptor[1]) if descriptor else None
+    return _descriptor_path(invoked[index])
 
 
 def _shell_argv_script_index(argv: list[str]) -> int | None:
@@ -6174,21 +6540,6 @@ def _shell_argv_script_index(argv: list[str]) -> int | None:
     script = _shell_c_operand(invoked)
     word = invoked[script] if script is not None else None
     return word.argv_index if isinstance(word, _ArgvWord) else None
-
-
-def _shell_c_script(
-    words: list[str], source: tuple[list[str], dict[str, str]] | None = None
-) -> str | None:
-    if source is not None:
-        # Source tokens distinguish actual redirects from literal script arguments.
-        tokens, literals = source
-        arguments = _move_leading_redirects(tokens, literals)
-        words = [words[index] for index in _argument_indexes(arguments, literals)]
-    invoked, _, failed = _unwrap_invocation(words, _shell_builtin(words))
-    if failed:
-        return None
-    index = _shell_c_operand(invoked)
-    return invoked[index] if index is not None else None
 
 
 def _find_execs(words: list[str]) -> list[list[str]]:
@@ -6419,6 +6770,7 @@ def _run_list(
     persist_dir: bool,
     bind: bool,
     executed: list[_Piece] | None = None,
+    tested: bool = False,
 ) -> bool:
     ok = dirs.status
     start = 0
@@ -6431,17 +6783,25 @@ def _run_list(
         prev = ";"
         for term, pipeline in items[start : end + 1]:
             if (prev != "&&" or ok) and (prev != "||" or not ok):
-                ok = _run_pipeline(
-                    pipeline,
-                    list_dirs,
-                    depth,
-                    out,
-                    literals,
-                    persist_dir=persist_dir,
-                    bind=bind,
-                    executed=executed,
-                )
+                inherited = list_dirs.ignore_errexit
+                guarded = tested or term in {"&&", "||"} or pipeline.negated
+                list_dirs.ignore_errexit = inherited or guarded
+                try:
+                    ok = _run_pipeline(
+                        pipeline,
+                        list_dirs,
+                        depth,
+                        out,
+                        literals,
+                        persist_dir=persist_dir,
+                        bind=bind,
+                        executed=executed,
+                    )
+                finally:
+                    list_dirs.ignore_errexit = inherited
                 list_dirs.status = ok
+                if not ok and list_dirs.errexit and not (inherited or guarded):
+                    list_dirs.exit_status = False
                 if list_dirs.exit_status is not None:
                     if not background:
                         return list_dirs.exit_status
@@ -6518,9 +6878,12 @@ def _run_substitutions(
     if depth >= _NESTED_SHELL_DEPTH:
         return
     for substitution in _word_substitutions(words, literals, dirs.assignments):
+        child = _copy_dirs(dirs)
+        if substitution.source.startswith(("$(", "`")):
+            child.errexit = False
         _run_text(
             substitution.body,
-            _copy_dirs(dirs),
+            child,
             depth + 1,
             out,
             bind=True,
@@ -6672,7 +7035,7 @@ def _eval_arith(
             operand = expression(15, active)
             value = _arith_signed(_ARITHMETIC_UNARY[op[0]](integer(operand, active)))
         elif op == "(":
-            value = expression(1, active)
+            value = integer(expression(1, active), active)
             close = peek()
             if close is None or close[3] != ")":
                 raise ValueError(text)
@@ -6770,6 +7133,8 @@ def _run_user_function(
     depth: int,
     out: list[tuple[list[str], str]],
 ) -> bool:
+    if depth >= _NESTED_SHELL_DEPTH:
+        return True
     body, literals = dirs.functions[name]
     fork = _copy_dirs(dirs)
     fork.in_function = True
@@ -6777,7 +7142,7 @@ def _run_user_function(
     fork.abort_shell = False
     fork.status = True
     ok = _run_list(
-        body, fork, depth, out, literals, persist_dir=True, bind=True
+        body, fork, depth + 1, out, literals, persist_dir=True, bind=True
     )
     if fork.abort_shell:
         dirs.abort_shell = True
@@ -6808,7 +7173,14 @@ def _run_compound(
     if piece.kind == "if":
         for cond, body in piece.clauses:
             if _run_list(
-                cond, dirs, depth, out, literals, persist_dir=persist_dir, bind=bind
+                cond,
+                dirs,
+                depth,
+                out,
+                literals,
+                persist_dir=persist_dir,
+                bind=bind,
+                tested=True,
             ):
                 return _run_list(
                     body, dirs, depth, out, literals, persist_dir=persist_dir, bind=bind
@@ -6823,7 +7195,14 @@ def _run_compound(
     if piece.kind in {"while", "until"}:
         cond = piece.clauses[0][0] if piece.clauses else []
         ok = _run_list(
-            cond, dirs, depth, out, literals, persist_dir=persist_dir, bind=bind
+            cond,
+            dirs,
+            depth,
+            out,
+            literals,
+            persist_dir=persist_dir,
+            bind=bind,
+            tested=True,
         )
         take = ok if piece.kind == "while" else not ok
         if not take:
@@ -6911,6 +7290,11 @@ def _run_pipeline(
             )
         elif piece.kind in {"sub", "brace"}:
             group_dirs = _copy_dirs(stage_dirs) if piece.kind == "sub" else stage_dirs
+            inherited = group_dirs.input_fds
+            redirects = _input_redirects(words, inherited)
+            if redirects.failed:
+                last = all_ok = False
+                continue
             entry_cwd = group_dirs.cwd
             group_start = previous
             group_stderr = ""
@@ -6933,9 +7317,7 @@ def _run_pipeline(
                 body_stages = []
             elif not tokens:
                 body_stages = executed
-            inherited = group_dirs.input_fds
-            scoped: set[str] = set()
-            group_dirs.input_fds, _ = _input_redirects(words, inherited, scoped=scoped)
+            group_dirs.input_fds = redirects.routes
             try:
                 last = _run_list(
                     piece.body,
@@ -6948,7 +7330,7 @@ def _run_pipeline(
                     executed=body_stages,
                 )
             finally:
-                _restore_input_routes(group_dirs, inherited, scoped)
+                _restore_group_routes(group_dirs, inherited, redirects)
             if group_stderr and body_stages is not None and not _literal_group_noops(
                 body_stages, out[previous:], literals, group_dirs.assignments
             ):
@@ -6959,6 +7341,10 @@ def _run_pipeline(
                 )
                 previous += 1
         else:
+            commandless = all(
+                _ASSIGN_PREFIX.match(tokens[index])
+                for index in _argument_indexes(tokens, literals)
+            )
             if tokens and _is_redirect(tokens[0], literals):
                 # A commandless redirect such as $(< path) still opens a file.
                 words.insert(0, ":")
@@ -6972,6 +7358,7 @@ def _run_pipeline(
                 persist_dir=multi or persist_dir,
                 bind=multi or bind,
                 source=(piece.words, literals),
+                commandless=commandless,
             )
             if piece.pipe_stderr and len(out) > previous:
                 # Apply the implicit 2>&1 to the stage after its explicit redirects.
@@ -7027,6 +7414,7 @@ def _run_simple(
     persist_dir: bool,
     bind: bool,
     source: tuple[list[str], dict[str, str]] | None = None,
+    commandless: bool = False,
 ) -> bool:
     if not words:
         return True
@@ -7039,13 +7427,20 @@ def _run_simple(
     if bind and source is None:
         _absorb_words(words, dirs.assignments, {})
     cwd = dirs.cwd
-    _note_generated_file(words, cwd)
     out.append((list(words), cwd))
+    redirects = _input_redirects(words, dirs.input_fds)
+    if redirects.failed:
+        return False
+    builtin = [] if commandless else _shell_builtin(words)
+    descriptors = redirects.routes
+    _keep_input_routes(dirs, builtin, redirects)
+    if commandless:
+        return True
+    environment = _prefix_assignments(*source, dirs.assignments) if source else {}
+    launch = _Launch(dirs, environment)
+    _note_generated_file(words, cwd)
     if persist_dir:
         _apply_directory(words, dirs)
-    builtin = _shell_builtin(words)
-    descriptors, moves = _input_redirects(words, dirs.input_fds)
-    _keep_input_routes(dirs, builtin, descriptors, moves)
     if builtin[:1] == ["read"]:
         read_args = [builtin[i] for i in _argument_indexes(builtin, {})][1:]
         consumed = _read_input(read_args)
@@ -7059,6 +7454,8 @@ def _run_simple(
             result = route.consume(read)
             if result is not None:
                 return result
+        if not read.assigns:
+            return False
     elif descriptors:
         for fd in _stdin_consumers(words):
             route = descriptors.get(fd)
@@ -7085,44 +7482,42 @@ def _run_simple(
     if words[:1] and words[0] in dirs.functions:
         return _run_user_function(words[0], dirs, depth, out)
     replaces_shell = _exec_replaces_shell(builtin, dirs)
-    invoked, directory, failed = _unwrap_invocation(words, builtin)
+    invoked, directory, failed = _unwrap_invocation(words, builtin, launch)
     if failed:
         if replaces_shell:
-            dirs.exit_status = False
-        return False
+            dirs.exit_status = launch.detached
+        return launch.detached
     if depth < _NESTED_SHELL_DEPTH:
         child_cwd = _resolve_path(directory, cwd) if directory else cwd
         program = posixpath.basename(invoked[0]).lower() if invoked else ""
         script = ""
         if program in _SHELLS:
             shell_args = [invoked[i] for i in _argument_indexes(invoked, {})]
-            if not _shell_startup(shell_args).runs:
+            startup = _shell_startup(shell_args)
+            if not startup.runs:
+                status = launch.detached or not startup.failed
                 if replaces_shell:
-                    dirs.exit_status = True
-                return True
-            command_script = _shell_c_script(words, source)
+                    dirs.exit_status = status
+                return status
             script = (
-                command_script
-                if command_script is not None
+                shell_args[startup.operand]
+                if startup.command
                 else _script_file(invoked, child_cwd)
             )
-            if replaces_shell and (script_fd := _shell_script_fd(words)) is not None:
+            if (
+                replaces_shell
+                and (script_fd := _shell_script_fd(words, launch)) is not None
+            ):
                 route = descriptors.get(script_fd)
                 if isinstance(route, _InputSource):
                     script = route.replacement_script or ""
         if script:
             fork = _child_shell_dirs(dirs, invoked, child_cwd)
-            if source is not None:
-                tokens, literals = source
-                assignments: list[str] = []
-                for index in _argument_indexes(tokens, literals):
-                    if not _ASSIGN_PREFIX.match(tokens[index]):
-                        break
-                    assignments.append(tokens[index])
-                _absorb_words(assignments, fork.assignments, literals)
-            status = _run_text(
+            fork.assignments.update(environment)
+            child_ok = _run_text(
                 script, fork, depth + 1, out, bind=True, persist_dir=True
             )
+            status = launch.detached or child_ok
             if replaces_shell:
                 dirs.exit_status = status
             return status
@@ -7171,7 +7566,7 @@ def _run_simple(
                         remote, _copy_dirs(dirs), depth + 1, out,
                         persist_dir=False, bind=False,
                     )
-    status = _command_succeeds(invoked if replaces_shell else words, dirs)
+    status = launch.detached or _command_succeeds(invoked, builtin, dirs)
     if replaces_shell:
         dirs.exit_status = status
     return status
