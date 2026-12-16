@@ -478,6 +478,19 @@ class _ShellSubstitution(_ShellExpansion):
         return self.source[1 if self.source.startswith("`") else 2 : -1]
 
 
+class _FoldedSubstitution(_ShellSubstitution):
+    """An empty token marker for a successful, already folded expansion."""
+
+    conditions: tuple[tuple[str, str, str], ...]
+
+    def __new__(
+        cls, conditions: tuple[tuple[str, str, str], ...]
+    ) -> "_FoldedSubstitution":
+        word = super().__new__(cls, "", "", "")
+        word.conditions = conditions
+        return word
+
+
 class _ConditionalParameter(_ShellExpansion):
     """A default or alternate parameter word that may contain substitutions."""
 
@@ -1635,12 +1648,17 @@ class _InputRedirects:
     destinations: set[str] = _field(default_factory=set)
     moves: set[str] = _field(default_factory=set)
     failed: bool = False
+    replaces_stdin: bool = False
 
     def apply(self, operator: str, target: str, heredoc: int | None = None) -> None:
         if self.failed:
             return
         fd = _printf_redirect_fd(operator)
         self.destinations.add(fd)
+        if fd == "0" and (
+            operator in {"<", "<>"} or (operator in {"<&", ">&"} and target == "-")
+        ):
+            self.replaces_stdin = True
         if operator == "<<":
             self.routes[fd] = (
                 _InputSource(target.body, target.replacement_script)
@@ -1661,6 +1679,9 @@ class _InputRedirects:
             elif operator in {"<", "<>"}:
                 source = _descriptor_path(target)
             if source is not None:
+                if len(source) > 10 or int(source) > 2**31 - 1:
+                    self.failed = True
+                    return
                 route = self.routes.get(source, source)
                 if route is None:
                     self.failed = True
@@ -1668,13 +1689,21 @@ class _InputRedirects:
                 self.routes[fd] = route
                 if move and source != fd:
                     self.routes[source] = None
-                    self.moves.add(source)
+                    # An earlier redirect to the source already saved its
+                    # original route for restoration.
+                    if source not in self.destinations:
+                        self.moves.add(source)
             else:
+                if (
+                    operator in {"<&", ">&"}
+                    and (operator == "<&" or fd != "1" or move)
+                    and _NON_LITERAL.isdisjoint(target)
+                ):
+                    self.failed = True
+                    return
                 body = None if operator in {"<", "<>"} and target != "/dev/null" else ""
                 self.routes[fd] = _InputSource(body)
-                if operator in {"&>", "&>>"} or (
-                    operator == ">&" and not isinstance(operator, _DescriptorRedirect)
-                ):
+                if operator in {"&>", "&>>"} or (operator == ">&" and fd == "1"):
                     self.destinations.add("2")
                     self.routes["2"] = _InputSource("")
 
@@ -1726,6 +1755,7 @@ class _HeredocRead:
     count: int | None = None
     check_only: bool = False
     assigns: bool = True
+    invalid_subscript: bool = False
 
     def consume(self, body: str) -> tuple[str, bool]:
         if self.check_only:
@@ -1770,7 +1800,10 @@ class _HeredocPlan:
     depth: int = 0
 
 
-def _read_input(words: list[str]) -> tuple[str, _HeredocRead] | None:
+_READ_DESTINATION = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[(.+)\])?", re.DOTALL)
+
+
+def _read_input(words: list[str], dirs: "_Dirs") -> tuple[str, _HeredocRead] | None:
     """Parse the shell builtin's input descriptor and consumption options."""
     fd = "0"
     delimiter: str | None = "\n"
@@ -1802,13 +1835,16 @@ def _read_input(words: list[str]) -> tuple[str, _HeredocRead] | None:
                         return None
                     fd = descriptor
                 elif option in "nN":
-                    if not re.fullmatch(r"[0-9]{1,10}", value):
+                    number = re.fullmatch(r"([+-]?)0*([0-9]{1,10})", value)
+                    if number is None:
                         return None
-                    count = int(value)
+                    count = int(number[1] + number[2])
+                    if not 0 <= count <= 2**31 - 1:
+                        return None
                     exact_count = option == "N"
                 elif option == "t":
-                    number = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
-                    if not re.fullmatch(number, value):
+                    timeout_pattern = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+                    if not re.fullmatch(timeout_pattern, value):
                         return None
                     check_only = not value.lstrip("+-").strip("0.")
                     if value.startswith("-") and not check_only:
@@ -1816,18 +1852,39 @@ def _read_input(words: list[str]) -> tuple[str, _HeredocRead] | None:
                 break
             elif option not in "es":
                 return None
-    if array is not None:
+    invalid_subscript = False
+    if check_only:
+        assigns = True
+    elif array is not None:
         assigns = _VARIABLE_NAME.fullmatch(array) is not None
     else:
-        valid = [
-            bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\[.+\])?", name, re.DOTALL))
-            for name in destinations
-        ]
-        if valid and not valid[0]:
+        matches = [_READ_DESTINATION.fullmatch(name) for name in destinations]
+        if matches and matches[0] is None:
             return None
-        assigns = all(valid)
+        assigns = all(matches)
+        for match in matches:
+            if match is None:
+                break
+            name, subscript = match.groups()
+            if (
+                subscript is None
+                or name in dirs.associative_arrays
+                or any(opener in subscript for opener in _SUBSTITUTION_OPENERS)
+            ):
+                continue
+            try:
+                if subscript.strip():
+                    _eval_arith(subscript, dict(dirs.assignments))
+            except (ValueError, ZeroDivisionError, RecursionError):
+                invalid_subscript = True
+                break
     return fd, _HeredocRead(
-        None if exact_count else delimiter, raw, count, check_only, assigns
+        None if exact_count else delimiter,
+        raw,
+        count,
+        check_only,
+        assigns,
+        invalid_subscript,
     )
 
 
@@ -1929,8 +1986,6 @@ def _heredoc_effect(
     if builtin[:1] == ["exit"]:
         arguments = [builtin[i] for i in _argument_indexes(builtin, {})][1:]
         return _operand_success(arguments, previous), True
-    if words and words[0] in dirs.functions:
-        return _run_user_function(words[0], dirs, depth, []), False
     replacement = _exec_replaces_shell(builtin, dirs)
     invoked, directory, failed = _unwrap_invocation(words, builtin, launch)
     if failed:
@@ -2005,22 +2060,30 @@ def _read_status(
 
 
 def _keep_input_routes(
-    dirs: "_Dirs", builtin: list[str], redirects: _InputRedirects
+    dirs: "_Dirs", builtin: list[str], redirects: _InputRedirects, *, function: bool
 ) -> None:
-    if builtin[:1] == ["exec"] and _peel_exec(builtin) == []:
+    if (
+        not redirects.failed
+        and not function
+        and builtin[:1] == ["exec"]
+        and _peel_exec(builtin) == []
+    ):
         dirs.input_fds = redirects.routes
-    elif not builtin or builtin[0] in _BASH_BUILTINS:
+    elif function or not builtin or builtin[0] in _BASH_BUILTINS:
+        # Bash restores temporary redirect destinations even when a later
+        # redirect fails. Sources already closed by a move stay closed.
         dirs.input_fds.update(dict.fromkeys(redirects.moves))
 
 
 def _restore_group_routes(
     dirs: "_Dirs", inherited: _InputRoutes, redirects: _InputRedirects
 ) -> None:
-    for fd in redirects.destinations:
-        if fd in inherited:
-            dirs.input_fds[fd] = inherited[fd]
-        else:
-            dirs.input_fds.pop(fd, None)
+    if not redirects.failed:
+        for fd in redirects.destinations:
+            if fd in inherited:
+                dirs.input_fds[fd] = inherited[fd]
+            else:
+                dirs.input_fds.pop(fd, None)
     dirs.input_fds.update(dict.fromkeys(redirects.moves))
 
 
@@ -2046,6 +2109,7 @@ def _heredoc_simple(
     keep: bool,
 ) -> tuple[int, bool, list[_HeredocAction], bool]:
     """One simple command. Return status, stdin actions, and whether it exits."""
+    start = index
     words: list[str] = []
     raw: list[str] = []
     redirects = _InputRedirects(dict(dirs.input_fds))
@@ -2074,24 +2138,46 @@ def _heredoc_simple(
         index += 1
     if not keep:
         return index, True, [], False
+    function = bool(words and words[0] in dirs.functions)
+    builtin = _shell_builtin(words)
     if redirects.failed:
+        _keep_input_routes(dirs, builtin, redirects, function=function)
         return index, False, [], False
     launch = _Launch(dirs, _prefix_assignments(raw, literals, dirs.assignments))
     _absorb_words(raw, dirs.assignments, literals)
+    if function:
+        _keep_input_routes(dirs, builtin, redirects, function=True)
+        ok = _run_user_function(
+            words[0], dirs, plan.depth, [], descriptors=redirects.routes
+        )
+        return index, ok, [], False
     actions: list[_HeredocAction] = []
-    builtin = _shell_builtin(words)
     status = None
-    if (script_fd := _shell_script_fd(words, launch)) is not None:
+    invalid_subscript = False
+    if not words:
+        scope = _SCOPE.get()
+        scope_token = _SCOPE.set(
+            replace(scope, files=dict(scope.files)) if scope is not None else None
+        )
+        try:
+            status = _run_substitutions(
+                tokens[start:index], literals, dirs, plan.depth, []
+            ) or redirects.replaces_stdin
+        finally:
+            _SCOPE.reset(scope_token)
+    elif (script_fd := _shell_script_fd(words, launch)) is not None:
         actions.append((script_fd, None, _exec_replaces_shell(builtin, dirs)))
     elif builtin[:1] == ["read"]:
-        consumed = _read_input(builtin[1:])
+        consumed = _read_input(builtin[1:], dirs)
         if consumed is None:
             status = False
         else:
             fd, read = consumed
+            route = redirects.routes.get(fd, fd)
+            invalid_subscript = read.invalid_subscript and route is not None
             status = (
-                _read_status(read, redirects.routes.get(fd, fd), plan.bodies)
-                if read.assigns
+                _read_status(read, route, plan.bodies)
+                if read.assigns and not invalid_subscript
                 else False
             )
             actions.append((fd, read, False))
@@ -2100,9 +2186,9 @@ def _heredoc_simple(
             (fd, _HeredocRead(None), False) for fd in _stdin_consumers(words)
         )
     actions = _absorb_heredoc(plan, actions, redirects.routes, keep=True)
-    _keep_input_routes(dirs, builtin, redirects)
+    _keep_input_routes(dirs, builtin, redirects, function=False)
     if status is not None:
-        return index, status, actions, False
+        return index, status, actions, invalid_subscript
     ok, terminates = _heredoc_effect(words, previous, launch, plan.depth)
     return index, ok, actions, terminates
 
@@ -2179,9 +2265,9 @@ def _heredoc_group(
             func_name=func_name,
         )
     if redirects is not None:
+        _restore_group_routes(group_dirs, inherited, redirects)
         if redirects.failed:
             return index, False, []
-        _restore_group_routes(group_dirs, inherited, redirects)
     return index, ok, actions
 
 
@@ -2454,6 +2540,7 @@ def _heredoc_commands(
         executes = (
             keep
             and not stopped
+            and not dirs.noexec
             and (prev_op != "&&" or prev_ok)
             and (prev_op != "||" or not prev_ok)
         )
@@ -2525,12 +2612,14 @@ def _heredoc_commands(
                 term = tokens[index] if index < len(tokens) else ";"
                 if not piped_in:
                     dirs.assignments = stage_dirs.assignments
+                    dirs.associative_arrays = stage_dirs.associative_arrays
                     dirs.functions = stage_dirs.functions
                     dirs.pipefail = stage_dirs.pipefail
                     dirs.errexit = stage_dirs.errexit
                     dirs.execfail = stage_dirs.execfail
                     if term != "&":
                         dirs.input_fds = stage_dirs.input_fds
+                        dirs.noexec = stage_dirs.noexec
                         stopped = terminates
                 if (
                     not prev_ok
@@ -2687,6 +2776,8 @@ def _splice_printf(
     suffix: str,
     *,
     double: bool,
+    folded_statuses: dict[str, str] | None,
+    conditions: list[tuple[int, tuple[str, str, str]]],
 ) -> tuple[bool, str]:
     """Append folded printf text. False leaves the substitution in place."""
     attach = True
@@ -2697,6 +2788,14 @@ def _splice_printf(
             attach = False
     if not attach:
         return False, pending
+    if folded_statuses is not None:
+        marker = f"\0literal_folded{len(folded_statuses)}\0"
+        while marker in value:
+            marker = marker[:-1] + "_\0"
+        folded_statuses[marker] = _FoldedSubstitution(
+            tuple(condition for _, condition in conditions)
+        )
+        parts.append(marker)
     parts.append(_quote_expansion(output, double))
     if suffix and double:
         pending += suffix
@@ -2705,7 +2804,12 @@ def _splice_printf(
     return True, pending
 
 
-def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
+def _expand_printf_subs(
+    value: str,
+    *,
+    allow_absolute: bool = False,
+    folded_statuses: dict[str, str] | None = None,
+) -> str:
     """Replace a static ``$(printf ...)`` with the text printf would write."""
     parts: list[str] = []
     index = 0
@@ -2713,6 +2817,7 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
     single = False
     double = False
     pending = ""
+    conditions: list[tuple[int, tuple[str, str, str]]] = []
     while index < length:
         char = value[index]
         if single:
@@ -2739,26 +2844,41 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
                 pending = ""
             index += 1
             continue
+        while conditions and index >= conditions[-1][0]:
+            conditions.pop()
+        if char == "$" and folded_statuses is not None:
+            if (parameter := _CONDITIONAL_PARAMETER.match(value, index)) and (
+                end := _parameter_end(value, parameter.end(), '"' if double else "")
+            ) is not None:
+                conditions.append((end, (parameter[1], parameter[2], parameter[3])))
         if value.startswith("$(", index):
             end = _balanced_paren(value, index + 1)
             if end is not None:
                 # The body is its own shell context, so nested quotes must not
                 # toggle the quotes that surround this substitution.
-                body = _expand_printf_subs(
-                    value[index + 2 : end - 1], allow_absolute=allow_absolute
-                )
+                original_body = value[index + 2 : end - 1]
+                body = _expand_printf_subs(original_body, allow_absolute=allow_absolute)
                 folded = _fold_printf_substitution(
                     body, allow_absolute=allow_absolute
                 )
                 if folded is not None:
                     output, suffix = folded
                     spliced, pending = _splice_printf(
-                        parts, pending, value, end, output, suffix, double=double
+                        parts,
+                        pending,
+                        value,
+                        end,
+                        output,
+                        suffix,
+                        double=double,
+                        folded_statuses=folded_statuses,
+                        conditions=conditions,
                     )
-                    if not spliced:
-                        parts.append("$(" + body + ")")
-                else:
-                    parts.append("$(" + body + ")")
+                    if spliced:
+                        index = end
+                        continue
+                kept_body = body if folded_statuses is None else original_body
+                parts.append(f"$({kept_body})")
                 index = end
                 continue
         if char == "`" and (backticks := _BACKTICK_BODY.match(value, index)):
@@ -2780,6 +2900,8 @@ def _expand_printf_subs(value: str, *, allow_absolute: bool = False) -> str:
                     output,
                     suffix,
                     double=double,
+                    folded_statuses=folded_statuses,
+                    conditions=conditions,
                 )
                 if not spliced:
                     parts.append(original)
@@ -2814,6 +2936,13 @@ def _expand_braces_and_classes(value: str) -> str:
     quote = ""
     while index < len(value):
         char = value[index]
+        arithmetic = (
+            (char == "$" and quote != "'" and value.startswith("$((", index))
+            or (char == "(" and not quote and value.startswith("((", index))
+        )
+        if arithmetic and (end := _arithmetic_end(value, index + (char == "$"))):
+            index = end
+            continue
         if not quote and (char.isspace() or char in ";|&()<>"):
             suffix = value[start:index]
             parts.extend((" ".join(word + suffix for word in variants), char))
@@ -2853,13 +2982,20 @@ def _expand_braces_and_classes(value: str) -> str:
     return "".join(parts)
 
 
-def _textual_expansions(value: str, dirs: "_Dirs | None" = None, depth: int = 0) -> str:
+def _textual_expansions(
+    value: str,
+    dirs: "_Dirs | None" = None,
+    depth: int = 0,
+    *,
+    folded_statuses: dict[str, str] | None = None,
+) -> str:
     """Expansions bash performs before the program sees the word."""
     return _expand_braces_and_classes(
         _expand_printf_subs(
             _expand_ansi_c(
                 _strip_heredoc_bodies(_fold_windows_paths(value), dirs, depth)
-            )
+            ),
+            folded_statuses=folded_statuses,
         )
     )
 
@@ -3302,8 +3438,23 @@ def _word_expansions(
             yield from sorted(matches)
 
 
+def _parameter_branch_runs(
+    name: str, colon: str, operator: str, known: _Assignments | None
+) -> bool:
+    # Missing bindings may come from the caller's environment.
+    if known is None or name not in known:
+        return True
+    binding = known[name]
+    present = bool(binding) if colon else binding is not None
+    return present == (operator == "+")
+
+
 def _word_substitutions(
-    words: list[str], literals: dict[str, str], known: _Assignments | None = None
+    words: list[str],
+    literals: dict[str, str],
+    known: _Assignments | None = None,
+    *,
+    include_folded: bool = False,
 ) -> Iterator[_ShellSubstitution]:
     scopes = [_word_expansions(words, literals)]
     while scopes:
@@ -3312,23 +3463,32 @@ def _word_substitutions(
             scopes.pop()
             continue
         _, _, expansion = match
+        if isinstance(expansion, _FoldedSubstitution):
+            if include_folded and all(
+                _parameter_branch_runs(*condition, known)
+                for condition in expansion.conditions
+            ):
+                yield expansion
+            continue
         if isinstance(expansion, _ShellSubstitution):
             yield expansion
             continue
         conditional = _CONDITIONAL_PARAMETER.match(expansion.source)
         assert conditional is not None
         name, colon, operator = conditional.groups()
-        # Missing bindings may come from the caller's environment.
-        if known is not None and name in known:
-            binding = known[name]
-            present = bool(binding) if colon else binding is not None
-            if present != (operator == "+"):
-                continue
+        if not _parameter_branch_runs(name, colon, operator, known):
+            continue
         word, nested = _protect_shell_literals(
             expansion.source[conditional.end():-1],
             capture_substitutions=True,
             parameter_quote=expansion.quote,
         )
+        if include_folded:
+            nested.update(
+                (marker, item)
+                for marker, item in literals.items()
+                if isinstance(item, _FoldedSubstitution)
+            )
         scopes.append(_word_expansions([word], nested))
 
 
@@ -3829,20 +3989,59 @@ def _command_succeeds(invoked: list[str], builtin: list[str], dirs: "_Dirs") -> 
             return _arithmetic_succeeds(arguments, dirs.assignments, literal=True)
         if builtin[0] == "set":
             return _apply_set_options(arguments, dirs)
-        parsed = _wrapper_options(
-            builtin[:1] + arguments,
-            dict.fromkeys(("-s", "-u", "-p", "-q", "-o"), False),
-        )
-        if parsed is not None:
-            index, flags = parsed
-            if "execfail" in arguments[index - 1 :] and "-o" not in flags:
-                if ("-s" in flags) != ("-u" in flags):
-                    dirs.execfail = "-s" in flags
-                return dirs.execfail or "-u" in flags
+        return _apply_shopt_options(arguments, dirs)
+    if builtin and builtin[0] in {"declare", "local", "readonly", "typeset", "unset"}:
+        _note_associative_arrays(builtin, dirs)
     if not invoked:
         return True
     program = posixpath.basename(invoked[0]).lower()
     return program != "false"
+
+
+def _apply_shopt_options(arguments: list[str], dirs: "_Dirs") -> bool:
+    parsed = _wrapper_options(
+        ["shopt", *arguments],
+        dict.fromkeys(("-s", "-u", "-p", "-q", "-o"), False),
+    )
+    if parsed is None:
+        return False
+    index, flags = parsed
+    enable, disable = "-s" in flags, "-u" in flags
+    if enable and disable:
+        return False
+    shell_options = "-o" in flags
+    valid = _BASH_SET_OPTIONS if shell_options else _BASH_SHOPT_OPTIONS
+    tracked = {"errexit", "noexec", "pipefail"} if shell_options else {"execfail"}
+    ok = True
+    for name in arguments[index - 1 :]:
+        if name not in valid:
+            ok = False
+        elif name in tracked:
+            if enable or disable:
+                setattr(dirs, name, enable)
+            else:
+                ok &= bool(getattr(dirs, name))
+    return ok
+
+
+def _note_associative_arrays(builtin: list[str], dirs: "_Dirs") -> None:
+    words = [builtin[i] for i in _argument_indexes(builtin, {})]
+    if words[0] == "unset":
+        parsed = _wrapper_options(words, dict.fromkeys(("-f", "-n", "-v"), False))
+        if parsed is not None and "-f" not in parsed[1]:
+            dirs.associative_arrays.difference_update(words[parsed[0] :])
+        return
+    parsed = _wrapper_options(
+        words, dict.fromkeys(("-" + flag for flag in "aAfFgIilnprtux"), False)
+    )
+    if parsed is None:
+        return
+    index, options = parsed
+    if "-A" in options and not options.keys() & {"-f", "-F", "-p"}:
+        for word in words[index:]:
+            name = word.partition("=")[0].removesuffix("+")
+            if _VARIABLE_NAME.fullmatch(name):
+                dirs.associative_arrays.add(name)
 
 
 def _short_shell_flags(option: str) -> str:
@@ -3855,9 +4054,11 @@ def _apply_bash_flags(
     option: str, args: Iterator[str], settings: dict[str, bool], *, startup: bool
 ) -> bool:
     flags = _short_shell_flags(option)
-    if not flags:
+    allowed = _BASH_SET_FLAGS | (set("oilrsDcO") if startup else {"o"})
+    if not flags or not allowed.issuperset(flags):
+        # Bash rolls back option flags on an invalid flag letter.
+        settings.pop("noexec", None)
         return False
-    allowed = _BASH_SET_FLAGS | (set("ilrsDcO") if startup else set())
     enabled = option.startswith("-")
     for flag in flags:
         if flag in {"o", "O"} and (startup or flag == "o"):
@@ -3867,14 +4068,14 @@ def _apply_bash_flags(
                 if name not in valid:
                     return False
                 settings[name] = enabled
-        elif flag in allowed:
+        else:
+            if flag == "D":
+                settings["dump_strings"] = True
             name = {"e": "errexit", "n": "noexec", "s": "stdin", "c": "command"}.get(
                 flag
             )
             if name is not None:
                 settings[name] = enabled
-        else:
-            return False
     return True
 
 
@@ -3890,6 +4091,7 @@ def _apply_set_options(arguments: list[str], dirs: "_Dirs") -> bool:
             break
     dirs.errexit = settings.get("errexit", dirs.errexit)
     dirs.pipefail = settings.get("pipefail", dirs.pipefail)
+    dirs.noexec = settings.get("noexec", dirs.noexec)
     return ok
 
 
@@ -4275,7 +4477,7 @@ _ENV_SIGNAL_OPTIONS = {"--block-signal", "--default-signal", "--ignore-signal"}
 
 
 def _unwrap_env(
-    words: list[str], environment: _Assignments | None = None
+    words: list[str], environment: _Assignments | None = None, *, cwd: str = ""
 ) -> tuple[list[str] | None, str, bool]:
     """Return the child, its directory, and whether GNU env refused to launch.
 
@@ -4287,6 +4489,7 @@ def _unwrap_env(
     index = 1
     directory: str | None = None
     null_mode = False
+    invalid_disposition = False
     short = ""
     splits = 0
     while index < len(arguments) or short:
@@ -4315,7 +4518,7 @@ def _unwrap_env(
             if has_value:
                 short = ""
         if option in _INFORMATION_OPTIONS:
-            return None, "", False
+            return None, "", has_value
         if option in _ENV_FLAG_OPTIONS and has_value:
             return None, "", True
         if option in _ENV_VALUE_OPTIONS and not has_value:
@@ -4327,17 +4530,16 @@ def _unwrap_env(
             null_mode = True
         elif option == "--chdir":
             directory = value
-        elif (
-            option == "--unset"
-            and (not value or "=" in value)
-            or option in _ENV_SIGNAL_OPTIONS
-            and any(
-                not _launcher_signal(name, allow_zero=False)
-                for name in value.split(",")
-                if name
-            )
-        ):
+        elif option == "--unset" and (not value or "=" in value):
             return None, "", True
+        elif option in _ENV_SIGNAL_OPTIONS:
+            names = [name for name in value.split(",") if name]
+            if any(not _launcher_signal(name, allow_zero=False) for name in names):
+                return None, "", True
+            if option != "--block-signal":
+                invalid_disposition |= any(
+                    _uncatchable_signal(name) for name in names
+                )
         elif option == "--split-string":
             splits += 1
             if splits > _NESTED_SHELL_DEPTH:
@@ -4371,6 +4573,8 @@ def _unwrap_env(
         directory == ""
         or (null_mode and child)
         or (directory is not None and not child)
+        or (child and invalid_disposition)
+        or (directory is not None and _has_non_directory_component(directory, cwd))
     ):
         return None, "", True
     return child, directory or "", False
@@ -4437,7 +4641,7 @@ def _after_stdbuf(words: list[str]) -> list[str] | None:
                 return None
             canon, has_value, value = resolved
             if canon in _INFORMATION_OPTIONS:
-                return []
+                return None if has_value else []
             kind = {"--input": "i", "--output": "o", "--error": "e"}[canon]
             if has_value:
                 mode = value
@@ -4607,8 +4811,7 @@ _WRAPPER_OPTIONS = {
 _TIMEOUT_DURATION = re.compile(
     r"\+?(?:(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
     r"|0[xX](?:[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?|\.[0-9a-fA-F]+)(?:[pP][+-]?[0-9]+)?"
-    r"|inf(?:inity)?)[smhd]?",
-    re.IGNORECASE,
+    r"|(?i:inf(?:inity)?))[smhd]?",
 )
 
 
@@ -4631,6 +4834,15 @@ def _launcher_signal(value: str, *, allow_zero: bool) -> bool:
         or (name == "EXIT" and allow_zero)
         or ("SIG" + name in signal.Signals.__members__)
     )
+
+
+def _uncatchable_signal(value: str) -> bool:
+    name = value.upper().removeprefix("SIG")
+    if name in {"KILL", "STOP"}:
+        return True
+    if number := re.fullmatch(r"0*([0-9]{1,3})", value):
+        return int(number[1]) in {signal.SIGKILL, signal.SIGSTOP}
+    return False
 
 
 def _external_option_value(option: str, value: str) -> bool:
@@ -4891,22 +5103,28 @@ _KNOWN_COMMANDS = (
 )
 
 
-def _command_lookup(name: str, cwd: str, *, external: bool = False) -> bool:
-    """Reject statically impossible lookups without inspecting the host PATH."""
-    if not name or (external and name in _SHELL_ONLY_BUILTINS):
+def _has_non_directory_component(path: str, cwd: str) -> bool:
+    """Detect known device paths before collapsing parent components."""
+    absolute = posixpath.join(cwd, path)
+    if not absolute.startswith("/") or not _NON_LITERAL.isdisjoint(absolute):
         return False
-    if "/" not in name:
-        return True
     parts: list[str] = []
-    for part in posixpath.join(cwd, name).split("/"):
+    for part in absolute.split("/"):
         if part == "..":
             if parts:
                 parts.pop()
         elif part and part != ".":
             parts.append(part)
             if parts in (["dev", "null"], ["dev", "zero"]):
-                return False
-    return True
+                return True
+    return False
+
+
+def _command_lookup(name: str, cwd: str, *, external: bool = False) -> bool:
+    """Reject statically impossible lookups without inspecting the host PATH."""
+    if not name or (external and name in _SHELL_ONLY_BUILTINS):
+        return False
+    return "/" not in name or not _has_non_directory_component(name, cwd)
 
 
 def _lookup_without_functions(
@@ -4939,11 +5157,15 @@ def _unwrap_command(
         if not words:
             break
         name = words[0]
-        if launch is not None and bypass_functions:
-            cwd = posixpath.join(launch.dirs.cwd, directory)
-            if not _lookup_without_functions(
-                name, launch.dirs, cwd, external=not peel_builtins
-            ):
+        cwd = posixpath.join(launch.dirs.cwd, directory) if launch else directory
+        if launch is not None:
+            if bypass_functions:
+                found = _lookup_without_functions(
+                    name, launch.dirs, cwd, external=not peel_builtins
+                )
+            else:
+                found = _command_lookup(name, cwd)
+            if not found:
                 return words, directory, True
         program = posixpath.basename(name).lower()
         if name in _SHELL_ONLY_BUILTINS:
@@ -4960,7 +5182,7 @@ def _unwrap_command(
             child = _after_stdbuf(words)
         elif program == "env":
             child, chdir, failed = _unwrap_env(
-                words, launch.environment if launch else None
+                words, launch.environment if launch else None, cwd=cwd
             )
             if failed or not child:
                 return words, directory, failed
@@ -5164,6 +5386,7 @@ class _Dirs:
     pipes: list[tuple[str, str]] = _field(default_factory=list)
     assignments: _Assignments = _field(default_factory=dict)
     status: bool = True
+    associative_arrays: set[str] = _field(default_factory=set)
     exit_status: bool | None = None
     functions: dict[str, tuple[list[tuple[str, "_Pipeline"]], dict[str, str]]] = _field(
         default_factory=dict
@@ -5174,6 +5397,7 @@ class _Dirs:
     errexit: bool = False
     ignore_errexit: bool = False
     execfail: bool = False
+    noexec: bool = False
     heredoc_literals: dict[str, str] = _field(default_factory=dict)
     input_fds: _InputRoutes = _field(default_factory=dict)
 
@@ -5236,12 +5460,14 @@ def _copy_dirs(dirs: _Dirs) -> _Dirs:
         dirs.pipes,
         dict(dirs.assignments),
         dirs.status,
+        associative_arrays=set(dirs.associative_arrays),
         functions=dict(dirs.functions),
         in_function=dirs.in_function,
         pipefail=dirs.pipefail,
         errexit=dirs.errexit,
         ignore_errexit=dirs.ignore_errexit,
         execfail=dirs.execfail,
+        noexec=dirs.noexec,
         heredoc_literals=dirs.heredoc_literals,
         input_fds=dict(dirs.input_fds),
     )
@@ -5252,11 +5478,13 @@ def _child_shell_dirs(dirs: _Dirs, invoked: list[str], cwd: str) -> _Dirs:
     child.cwd = cwd
     child.status = True
     child.input_fds.clear()
+    child.associative_arrays.clear()
     arguments = [invoked[i] for i in _argument_indexes(invoked, {})]
     settings = _shell_startup(arguments).settings
     child.pipefail = settings.get("pipefail", False)
     child.errexit = settings.get("errexit", False)
     child.execfail = settings.get("execfail", False)
+    child.noexec = settings.get("noexec", False)
     child.ignore_errexit = False
     return child
 
@@ -6441,6 +6669,8 @@ def _shell_startup(invoked: list[str]) -> _ShellStartup:
             return _ShellStartup(position + 1, False, False, False, True, settings)
         if option in _INFORMATION_OPTIONS:
             return _ShellStartup(position + 1, False, False, False, False, settings)
+        if option in {"--dump-strings", "--dump-po-strings"}:
+            settings["dump_strings"] = True
         if option in _SHELL_LONG_OPTIONS_WITH_VALUE:
             valid = next(entries, None) is not None
         elif option in _BASH_LONG_OPTIONS:
@@ -6458,7 +6688,11 @@ def _shell_startup(invoked: list[str]) -> _ShellStartup:
         index,
         command,
         settings.get("stdin", False),
-        not (failed or settings.get("noexec", False)),
+        not (
+            failed
+            or settings.get("noexec", False)
+            or settings.get("dump_strings", False)
+        ),
         failed,
         settings,
     )
@@ -6747,11 +6981,18 @@ def _run_text(
 ) -> bool:
     if depth > _NESTED_SHELL_DEPTH or not value:
         return True
+    # A single folded substitution already has the default success status.
+    folded: dict[str, str] | None = (
+        {} if value.count("$(") + value.count("`") // 2 > 1 else None
+    )
+    expanded = _textual_expansions(value, dirs, depth, folded_statuses=folded)
     tokens, literals = _execution_tokens(
-        _textual_expansions(value, dirs, depth),
+        expanded,
         group_braces=True,
         capture_substitutions=True,
     )
+    if folded:
+        literals.update(folded)
     literals.update(dirs.heredoc_literals)
     braces = {literal: token for token, literal in literals.items() if literal in {"{", "}"}}
     items, _index = _parse_list(_separate_control_tokens(tokens), 0, braces, literals)
@@ -6773,6 +7014,8 @@ def _run_list(
     tested: bool = False,
 ) -> bool:
     ok = dirs.status
+    if dirs.noexec:
+        return ok
     start = 0
     for end, (separator, _) in enumerate(items):
         if separator in {"&&", "||"} and end + 1 < len(items):
@@ -6805,6 +7048,10 @@ def _run_list(
                 if list_dirs.exit_status is not None:
                     if not background:
                         return list_dirs.exit_status
+                    break
+                if list_dirs.noexec:
+                    if not background:
+                        return ok
                     break
             prev = term
         if background:
@@ -6874,14 +7121,22 @@ def _run_substitutions(
     dirs: _Dirs,
     depth: int,
     out: list[tuple[list[str], str]],
-) -> None:
+) -> bool:
+    """Record expansion evidence and return the last command substitution status."""
+    status = True
     if depth >= _NESTED_SHELL_DEPTH:
-        return
-    for substitution in _word_substitutions(words, literals, dirs.assignments):
+        return status
+    for substitution in _word_substitutions(
+        words, literals, dirs.assignments, include_folded=True
+    ):
+        if isinstance(substitution, _FoldedSubstitution):
+            status = True
+            continue
         child = _copy_dirs(dirs)
-        if substitution.source.startswith(("$(", "`")):
+        command = substitution.source.startswith(("$(", "`"))
+        if command:
             child.errexit = False
-        _run_text(
+        result = _run_text(
             substitution.body,
             child,
             depth + 1,
@@ -6889,12 +7144,16 @@ def _run_substitutions(
             bind=True,
             persist_dir=True,
         )
+        if command:
+            status = result
+    return status
 
 
 _ARITHMETIC_TOKEN = re.compile(
     r"\s*(?:([0-9][a-zA-Z0-9_@#]*)"
     r"|(\$\{[a-zA-Z_][a-zA-Z0-9_]*\}|\$?[a-zA-Z_][a-zA-Z0-9_]*)"
-    r"|(<<=|>>=|[+*/%&^|-]=|\+\+|--|\*\*|&&|\|\||<<|>>|<=|>=|==|!=|[!~+*/%<>&^|(),:=?-]))"
+    r"|(<<=|>>=|[+*/%&^|-]=|\+\+|--|\*\*|&&|\|\||<<|>>|<=|>=|==|!="
+    r"|[!~+*/%<>&^|()\[\],:=?-]))"
 )
 _ARITHMETIC_UNARY: dict[str, Callable[[int], int]] = {
     "+": operator.pos,
@@ -7046,7 +7305,18 @@ def _eval_arith(
             if literal and variable.startswith("$"):
                 raise ValueError(text)
             name = variable.removeprefix("$").removeprefix("{").removesuffix("}")
-            value = integer(name, active) if variable.startswith("$") else name
+            if variable.startswith("$"):
+                value = integer(name, active)
+            else:
+                if (opening := peek()) and opening[3] == "[":
+                    index = opening.end()
+                    subscript = integer(expression(1, active), active)
+                    closing = peek()
+                    if closing is None or closing[3] != "]":
+                        raise ValueError(text)
+                    index = closing.end()
+                    name = f"{name}[{subscript}]"
+                value = name
         else:
             raise ValueError(text)
         if minimum <= 17 and (match := peek()) and match[3] in {"++", "--"}:
@@ -7132,6 +7402,8 @@ def _run_user_function(
     dirs: _Dirs,
     depth: int,
     out: list[tuple[list[str], str]],
+    *,
+    descriptors: _InputRoutes,
 ) -> bool:
     if depth >= _NESTED_SHELL_DEPTH:
         return True
@@ -7141,6 +7413,7 @@ def _run_user_function(
     fork.exit_status = None
     fork.abort_shell = False
     fork.status = True
+    fork.input_fds = descriptors
     ok = _run_list(
         body, fork, depth + 1, out, literals, persist_dir=True, bind=True
     )
@@ -7148,6 +7421,7 @@ def _run_user_function(
         dirs.abort_shell = True
         dirs.exit_status = False
         return False
+    dirs.noexec = fork.noexec
     return ok
 
 
@@ -7255,13 +7529,16 @@ def _run_pipeline(
     for stage, piece in enumerate(pipeline.pieces):
         # Expansion runs only for a reached stage and in a child directory
         # and assignment scope. Its evidence precedes the parent command.
+        substitution_status = True
         if piece.kind == "arith":
             expression, substitutions = _protect_shell_literals(
                 literals[piece.words[0]], capture_substitutions=True
             )
             _run_substitutions([expression], substitutions, target, depth, out)
         else:
-            _run_substitutions(piece.words, literals, target, depth, out)
+            substitution_status = _run_substitutions(
+                piece.words, literals, target, depth, out
+            )
         previous = len(out)
         tokens = piece.words
         # A redirect-free group contributes its executed body stages.
@@ -7293,6 +7570,7 @@ def _run_pipeline(
             inherited = group_dirs.input_fds
             redirects = _input_redirects(words, inherited)
             if redirects.failed:
+                _restore_group_routes(group_dirs, inherited, redirects)
                 last = all_ok = False
                 continue
             entry_cwd = group_dirs.cwd
@@ -7359,6 +7637,7 @@ def _run_pipeline(
                 bind=multi or bind,
                 source=(piece.words, literals),
                 commandless=commandless,
+                substitution_status=substitution_status,
             )
             if piece.pipe_stderr and len(out) > previous:
                 # Apply the implicit 2>&1 to the stage after its explicit redirects.
@@ -7415,9 +7694,10 @@ def _run_simple(
     bind: bool,
     source: tuple[list[str], dict[str, str]] | None = None,
     commandless: bool = False,
+    substitution_status: bool = True,
 ) -> bool:
     if not words:
-        return True
+        return substitution_status
     for word in words:
         if isinstance(word, _HybridWord):
             tokens, literals = _execution_tokens(
@@ -7429,13 +7709,17 @@ def _run_simple(
     cwd = dirs.cwd
     out.append((list(words), cwd))
     redirects = _input_redirects(words, dirs.input_fds)
+    builtin = [] if commandless else _shell_builtin(words)
+    function = not commandless and words[0] in dirs.functions
+    descriptors = redirects.routes
+    _keep_input_routes(dirs, builtin, redirects, function=function)
     if redirects.failed:
         return False
-    builtin = [] if commandless else _shell_builtin(words)
-    descriptors = redirects.routes
-    _keep_input_routes(dirs, builtin, redirects)
     if commandless:
-        return True
+        # Bash uses the status of a direct stdin redirect in a null command.
+        return substitution_status or redirects.replaces_stdin
+    if function:
+        return _run_user_function(words[0], dirs, depth, out, descriptors=descriptors)
     environment = _prefix_assignments(*source, dirs.assignments) if source else {}
     launch = _Launch(dirs, environment)
     _note_generated_file(words, cwd)
@@ -7443,17 +7727,20 @@ def _run_simple(
         _apply_directory(words, dirs)
     if builtin[:1] == ["read"]:
         read_args = [builtin[i] for i in _argument_indexes(builtin, {})][1:]
-        consumed = _read_input(read_args)
+        consumed = _read_input(read_args, dirs)
         if consumed is None:
             return False
         fd, read = consumed
         route = descriptors.get(fd, fd)
         if route is None:
             return False
-        if isinstance(route, _InputSource):
-            result = route.consume(read)
-            if result is not None:
-                return result
+        result = route.consume(read) if isinstance(route, _InputSource) else None
+        if read.invalid_subscript:
+            dirs.abort_shell = True
+            dirs.exit_status = False
+            return False
+        if result is not None:
+            return result
         if not read.assigns:
             return False
     elif descriptors:
@@ -7479,8 +7766,6 @@ def _run_simple(
             return False
         dirs.exit_status = _operand_success(arguments, dirs.status)
         return dirs.exit_status
-    if words[:1] and words[0] in dirs.functions:
-        return _run_user_function(words[0], dirs, depth, out)
     replaces_shell = _exec_replaces_shell(builtin, dirs)
     invoked, directory, failed = _unwrap_invocation(words, builtin, launch)
     if failed:
@@ -7585,7 +7870,7 @@ def _trace_shell(
                 )
             else:
                 dirs.status = _run_text(item, dirs, 0, out, bind=True, persist_dir=True)
-            if dirs.exit_status is not None:
+            if dirs.exit_status is not None or dirs.noexec:
                 break
     scope = _SCOPE.get()
     if commit and scope is not None:
