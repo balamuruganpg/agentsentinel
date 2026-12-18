@@ -1922,9 +1922,13 @@ def _read_input(words: list[str], dirs: "_Dirs") -> tuple[str, _HeredocRead] | N
     if check_only:
         assigns = True
     elif array is not None:
-        assigns = _VARIABLE_NAME.fullmatch(array) is not None
+        assigns = _VARIABLE_NAME.fullmatch(array) is not None and not dirs.is_readonly(
+            array
+        )
     else:
-        matches = [_READ_DESTINATION.fullmatch(name) for name in destinations]
+        matches = [
+            _READ_DESTINATION.fullmatch(name) for name in destinations or ["REPLY"]
+        ]
         if matches and matches[0] is None:
             return None
         assigns = all(matches)
@@ -1932,6 +1936,7 @@ def _read_input(words: list[str], dirs: "_Dirs") -> tuple[str, _HeredocRead] | N
             if match is None:
                 break
             name, subscript = match.groups()
+            assigns &= not dirs.is_readonly(name)
             if (
                 subscript is None
                 or name in dirs.associative_arrays
@@ -2735,6 +2740,8 @@ def _heredoc_commands(
                     dirs.shopt_options = stage_dirs.shopt_options
                     dirs.set_options = stage_dirs.set_options
                     if term != "&":
+                        dirs.readonly_variables = stage_dirs.readonly_variables
+                        dirs.local_variables = stage_dirs.local_variables
                         if lastpipe:
                             _restore_pipeline_stdin(
                                 stage_dirs, dirs.input_fds.get("0", "0")
@@ -3799,9 +3806,14 @@ def _function_header(
     if strict:
         while opener < len(tokens) and tokens[opener] == "\n":
             opener += 1
-    if opener >= len(tokens) or (
-        tokens[opener] != brace and not (strict and tokens[opener] == "(")
-    ):
+        if (
+            opener >= len(tokens)
+            or tokens[name_index] in _WORD_STOP | {"()", brace, _close_brace(braces)}
+            or _is_redirect(tokens[name_index], literals)
+        ):
+            raise _InvalidShellSyntax(tokens[index])
+        return tokens[name_index], opener
+    if opener >= len(tokens) or tokens[opener] != brace:
         return None
     name = tokens[name_index]
     if (
@@ -3852,19 +3864,48 @@ def _parse_function_piece(
     closing: str,
     *,
     strict: bool = False,
+    terminators: frozenset[str] = frozenset(),
 ) -> tuple[_Piece, int] | None:
     header = _function_header(tokens, index, braces, literals, strict=strict)
     if header is None or depth >= 64:
         return None
     name, opener = header
-    end = ")" if tokens[opener] == "(" else _close_brace(braces)
-    body, index = _parse_list(
-        tokens, opener + 1, braces, literals, depth + 1, end, strict=strict
-    )
-    if index >= len(tokens) or tokens[index] != end or (strict and not body):
-        return None
-    index += 1
+    token = tokens[opener]
+    if strict and token not in {"(", _open_brace(braces)}:
+        parser = _COMPOUND_PARSERS.get(token)
+        if parser is not None:
+            parsed = parser(
+                tokens, opener, depth + 1, braces, literals, closing, strict=True
+            )
+        elif token == "[[":
+            try:
+                end_index = tokens.index("]]", opener + 2)
+            except ValueError as error:
+                raise _InvalidShellSyntax(token) from error
+            parsed = _Piece("cmd", tokens[opener : end_index + 1]), end_index + 1
+        else:
+            parsed = _parse_arithmetic_piece(tokens, opener, literals, closing)
+        if parsed is None:
+            raise _InvalidShellSyntax(token)
+        piece, index = parsed
+        body = [(";", _Pipeline([piece], False))]
+    else:
+        end = ")" if token == "(" else _close_brace(braces)
+        body, index = _parse_list(
+            tokens, opener + 1, braces, literals, depth + 1, end, strict=strict
+        )
+        if index >= len(tokens) or tokens[index] != end or (strict and not body):
+            if strict:
+                raise _InvalidShellSyntax(end)
+            return None
+        index += 1
     redirects, index = _take_trailing_redirects(tokens, index, literals, closing)
+    if (
+        strict
+        and index < len(tokens)
+        and tokens[index] not in _LIST_END | _PIPES | {")", closing} | terminators
+    ):
+        raise _InvalidShellSyntax(tokens[index])
     return _Piece("func", [name], body, redirects=redirects), index
 
 
@@ -4108,7 +4149,14 @@ def _parse_pipeline(
             or strict and tokens[index + 1 : index + 3] == ["(", ")"]
         ):
             parsed_fn = _parse_function_piece(
-                tokens, index, depth, braces, literals, closing, strict=strict
+                tokens,
+                index,
+                depth,
+                braces,
+                literals,
+                closing,
+                strict=strict,
+                terminators=terminators,
             )
             if parsed_fn is not None:
                 piece, index = parsed_fn
@@ -4258,7 +4306,7 @@ def _command_succeeds(invoked: list[str], builtin: list[str], dirs: "_Dirs") -> 
             return _apply_set_options(arguments, dirs)
         return _apply_shopt_options(arguments, dirs)
     if builtin and builtin[0] in {"declare", "local", "readonly", "typeset", "unset"}:
-        _note_associative_arrays(builtin, dirs)
+        _note_variable_attributes(builtin, dirs)
     if not invoked:
         return True
     program = posixpath.basename(invoked[0]).lower()
@@ -4297,24 +4345,49 @@ def _apply_shopt_options(arguments: list[str], dirs: "_Dirs") -> bool:
     return ok
 
 
-def _note_associative_arrays(builtin: list[str], dirs: "_Dirs") -> None:
+def _note_variable_attributes(builtin: list[str], dirs: "_Dirs") -> None:
     words = [builtin[i] for i in _argument_indexes(builtin, {})]
-    if words[0] == "unset":
+    program = words[0]
+    if program == "unset":
         parsed = _wrapper_options(words, dict.fromkeys(("-f", "-n", "-v"), False))
         if parsed is not None and "-f" not in parsed[1]:
-            dirs.associative_arrays.difference_update(words[parsed[0] :])
+            dirs.associative_arrays.difference_update(
+                name for name in words[parsed[0] :] if not dirs.is_readonly(name)
+            )
         return
+    flags = "aAfp" if program == "readonly" else "aAfFgIilnprtux"
     parsed = _wrapper_options(
-        words, dict.fromkeys(("-" + flag for flag in "aAfFgIilnprtux"), False)
+        words, dict.fromkeys(("-" + flag for flag in flags), False)
     )
     if parsed is None:
         return
     index, options = parsed
-    if "-A" in options and not options.keys() & {"-f", "-F", "-p"}:
-        for word in words[index:]:
-            name = word.partition("=")[0].removesuffix("+")
-            if _VARIABLE_NAME.fullmatch(name):
-                dirs.associative_arrays.add(name)
+    if options.keys() & {"-f", "-F"} or ("-p" in options and program != "readonly"):
+        return
+    if program == "local" and not dirs.in_function:
+        return
+    readonly = program == "readonly" or "-r" in options
+    for word in words[index:]:
+        name = word.partition("=")[0].removesuffix("+")
+        if program != "readonly" and (destination := _READ_DESTINATION.fullmatch(name)):
+            name = destination[1]
+        if not _VARIABLE_NAME.fullmatch(name):
+            continue
+        if dirs.local_variables and program != "readonly" and "-g" not in options:
+            if name in dirs.readonly_variables:
+                continue
+            local = dirs.local_variables[-1]
+            local[name] = local.get(name, False) or readonly
+        elif readonly:
+            scopes = dirs.local_variables if program == "readonly" else []
+            for local in reversed(scopes):
+                if name in local:
+                    local[name] = True
+                    break
+            else:
+                dirs.readonly_variables.add(name)
+        if "-A" in options:
+            dirs.associative_arrays.add(name)
 
 
 def _short_shell_flags(option: str) -> str:
@@ -5425,7 +5498,11 @@ def _has_non_directory_component(path: str, cwd: str) -> bool:
 
 def _command_lookup(name: str, cwd: str, *, external: bool = False) -> bool:
     """Reject statically impossible lookups without inspecting the host PATH."""
-    if not name or name.endswith("/") or (external and name in _SHELL_ONLY_BUILTINS):
+    if (
+        not name
+        or name.endswith(("/", "/.", "/.."))
+        or (external and name in _SHELL_ONLY_BUILTINS)
+    ):
         return False
     return "/" not in name or not _has_non_directory_component(name, cwd)
 
@@ -5690,6 +5767,8 @@ class _Dirs:
     assignments: _Assignments = _field(default_factory=dict)
     status: bool = True
     associative_arrays: set[str] = _field(default_factory=set)
+    readonly_variables: set[str] = _field(default_factory=set)
+    local_variables: list[dict[str, bool]] = _field(default_factory=list)
     exit_status: bool | None = None
     functions: dict[str, tuple[_Piece, dict[str, str]]] = _field(
         default_factory=dict
@@ -5707,6 +5786,13 @@ class _Dirs:
     set_options: set[str] = _field(default_factory=lambda: set(_DEFAULT_SET_OPTIONS))
     heredoc_literals: dict[str, str] = _field(default_factory=dict)
     input_fds: _InputRoutes = _field(default_factory=dict)
+
+    def is_readonly(self, name: str) -> bool:
+        """Look up the attribute in the innermost declaring function first."""
+        for local in reversed(self.local_variables):
+            if name in local:
+                return local[name]
+        return name in self.readonly_variables
 
 
 def _resolve_path(value: str, cwd: str) -> str:
@@ -5768,6 +5854,8 @@ def _copy_dirs(dirs: _Dirs) -> _Dirs:
         dict(dirs.assignments),
         dirs.status,
         associative_arrays=set(dirs.associative_arrays),
+        readonly_variables=set(dirs.readonly_variables),
+        local_variables=[dict(local) for local in dirs.local_variables],
         functions=dict(dirs.functions),
         in_function=dirs.in_function,
         pipefail=dirs.pipefail,
@@ -5788,6 +5876,9 @@ def _child_shell_dirs(dirs: _Dirs, invoked: list[str], cwd: str) -> _Dirs:
     child.status = True
     child.input_fds.clear()
     child.associative_arrays.clear()
+    child.readonly_variables.clear()
+    child.local_variables.clear()
+    child.in_function = False
     arguments = [invoked[i] for i in _argument_indexes(invoked, {})]
     settings = _shell_startup(arguments).settings
     child.pipefail = child.errexit = child.monitor = child.noexec = False
@@ -7853,6 +7944,7 @@ def _run_user_function(
     definition, literals = dirs.functions[name]
     fork = _copy_dirs(dirs)
     fork.in_function = True
+    fork.local_variables.append({})
     fork.exit_status = None
     fork.abort_shell = False
     fork.status = True
@@ -7868,6 +7960,8 @@ def _run_user_function(
     ok = _run_list(
         definition.body, fork, depth + 1, out, literals, persist_dir=True, bind=True
     )
+    dirs.readonly_variables = fork.readonly_variables
+    dirs.local_variables = fork.local_variables[:-1]
     if fork.abort_shell:
         dirs.abort_shell = True
         dirs.exit_status = False
