@@ -3974,12 +3974,19 @@ _CONDITIONAL_UNARY_OPERATORS = frozenset(
 
 
 def _conditional_end(tokens: list[str], opener: int) -> int:
-    """Find the closing conditional token and check binary operand positions."""
+    """Find the closing conditional token and check operand positions."""
     try:
         end = tokens.index("]]", opener + 2)
     except ValueError as error:
         raise _InvalidShellSyntax(tokens[opener]) from error
     expression = [token for token in tokens[opener + 1 : end] if token != "\n"]
+    # The lexer splits punctuation even inside unquoted regex operands, where
+    # a trailing || can be part of the regex itself.
+    if expression and (
+        expression[-1] == "&&"
+        or expression[-1] == "||" and "=~" not in expression
+    ):
+        raise _InvalidShellSyntax(expression[-1])
     index = 0
     while index < len(expression):
         while index < len(expression) and expression[index] in {"!", "("}:
@@ -4513,7 +4520,14 @@ def _command_succeeds(invoked: list[str], builtin: list[str], dirs: "_Dirs") -> 
         if builtin[0] == "set":
             return _apply_set_options(arguments, dirs)
         return _apply_shopt_options(arguments, dirs)
-    if builtin and builtin[0] in {"declare", "local", "readonly", "typeset", "unset"}:
+    if builtin and builtin[0] in {
+        "declare",
+        "export",
+        "local",
+        "readonly",
+        "typeset",
+        "unset",
+    }:
         return _note_variable_attributes(builtin, dirs)
     if not invoked:
         return True
@@ -4577,14 +4591,16 @@ def _note_variable_attributes(builtin: list[str], dirs: "_Dirs") -> bool:
                         scope[name] = _VariableAttributes()
                     dirs.associative_arrays.discard(name)
         return ok
-    flags = "aAfp" if program == "readonly" else "aAfFgIilnprtux"
+    flags = {"readonly": "aAfp", "export": "fnp"}.get(program, "aAfFgIilnprtux")
     parsed = _wrapper_options(
         words, dict.fromkeys(("-" + flag for flag in flags), False)
     )
     if parsed is None:
         return True
     index, options = parsed
-    if options.keys() & {"-f", "-F"} or ("-p" in options and program != "readonly"):
+    if options.keys() & {"-f", "-F"} or (
+        "-p" in options and program not in {"readonly", "export"}
+    ):
         return True
     if program == "local" and not dirs.in_function:
         return True
@@ -4592,9 +4608,17 @@ def _note_variable_attributes(builtin: list[str], dirs: "_Dirs") -> bool:
     for word in words[index:]:
         name, equals, value = word.partition("=")
         name = name.removesuffix("+")
-        if program != "readonly" and (destination := _READ_DESTINATION.fullmatch(name)):
+        destination = _READ_DESTINATION.fullmatch(name)
+        if destination is not None and destination[2] is not None:
+            if program in {"readonly", "export"}:
+                ok = False
+                continue
             name = destination[1]
         if not _VARIABLE_NAME.fullmatch(name):
+            continue
+        if program == "export":
+            if equals and dirs.is_readonly(name):
+                ok = False
             continue
         if dirs.local_variables and program != "readonly" and "-g" not in options:
             scope = dirs.local_variables[-1]
