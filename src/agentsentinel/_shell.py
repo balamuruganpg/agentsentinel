@@ -416,9 +416,9 @@ class _Piece:
     # Compound commands keep their clauses here. Each entry is a condition
     # list plus the body that runs when that condition is taken. ``alternate``
     # is the ``else`` list. ``patterns`` is ``(patterns, body, separator)``.
-    clauses: list[tuple[list[tuple[str, "_Pipeline"]], list[tuple[str, "_Pipeline"]]]] = (
-        _field(default_factory=list)
-    )
+    clauses: list[
+        tuple[list[tuple[str, "_Pipeline"]], list[tuple[str, "_Pipeline"]]]
+    ] = _field(default_factory=list)
     alternate: list[tuple[str, "_Pipeline"]] = _field(default_factory=list)
     patterns: list[tuple[list[str], list[tuple[str, "_Pipeline"]], str]] = _field(
         default_factory=list
@@ -476,6 +476,10 @@ class _ArgvWord(_LiteralRedirect):
 
 class _ArithmeticExpression(str):
     """The original expression of a shell arithmetic command."""
+
+
+class _ArrayAssignment(str):
+    """A compound array assignment retained as a single shell word."""
 
 
 class _HeredocBody(str):
@@ -826,9 +830,7 @@ def _process_source(token: str | None, literals: dict[str, str]) -> str | None:
     if token is None:
         return None
     expansion = literals.get(token)
-    if isinstance(expansion, _ShellSubstitution) and expansion.source.startswith(
-        "<("
-    ):
+    if isinstance(expansion, _ShellSubstitution) and expansion.source.startswith("<("):
         return expansion.source
     return None
 
@@ -1046,8 +1048,10 @@ def _strip_heredoc_bodies(
                 single = False
             index += 1
             continue
-        if char == "\\" and index + 1 < length and (
-            not double or value[index + 1] in "\"\\$`\n"
+        if (
+            char == "\\"
+            and index + 1 < length
+            and (not double or value[index + 1] in '"\\$`\n')
         ):
             parts.append(value[index : index + 2])
             if value[index + 1] != "\n":
@@ -1177,9 +1181,7 @@ def _strip_heredoc_bodies(
                     )
                 if residues:
                     parts.append(" " + " ".join(residues))
-                if scripts or (
-                    not unclosed and _text_follows_heredoc(value, body_at)
-                ):
+                if scripts or (not unclosed and _text_follows_heredoc(value, body_at)):
                     parts.append("\n")
                 parts.extend(scripts)
                 if continued:
@@ -1310,28 +1312,24 @@ def _static_printf_after_exports(body: str) -> str | None:
     """Resolve a wrapped static printf after valid, semicolon-separated exports."""
     tokens, literals = _execution_tokens(body, group_braces=True)
     braces = {
-        literal: token
-        for token, literal in literals.items()
-        if literal in {"{", "}"}
+        literal: token for token, literal in literals.items() if literal in {"{", "}"}
     }
-    items, _index = _parse_list(
-        _separate_control_tokens(tokens), 0, braces, literals
-    )
+    items, _index = _parse_list(_separate_control_tokens(tokens), 0, braces, literals)
     if len(items) < 2:
         return None
 
     commands: list[list[str]] = []
     for index, (separator, pipeline) in enumerate(items):
-        if pipeline.negated or len(pipeline.pieces) != 1 or (
-            index < len(items) - 1 and separator != ";"
+        if (
+            pipeline.negated
+            or len(pipeline.pieces) != 1
+            or (index < len(items) - 1 and separator != ";")
         ):
             return None
         piece = pipeline.pieces[0]
         if piece.kind != "cmd":
             return None
-        commands.append(
-            [_restore_shell_word(word, literals) for word in piece.words]
-        )
+        commands.append([_restore_shell_word(word, literals) for word in piece.words])
 
     for command in commands[:-1]:
         if not command or command[0] != "export":
@@ -1733,7 +1731,8 @@ class _InputRedirects:
             self.routes[fd] = None
         else:
             move = operator in {"<&", ">&"} and (
-                target.move if isinstance(target, _DescriptorTarget)
+                target.move
+                if isinstance(target, _DescriptorTarget)
                 else target.endswith("-")
             )
             source = None
@@ -1761,7 +1760,8 @@ class _InputRedirects:
                     operator in {"<&", ">&"}
                     and (operator == "<&" or fd != "1" or move)
                     and not (
-                        target.unresolved if isinstance(target, _DescriptorTarget)
+                        target.unresolved
+                        if isinstance(target, _DescriptorTarget)
                         else not _NON_LITERAL.isdisjoint(target)
                     )
                 ):
@@ -2050,8 +2050,11 @@ def _stdin_consumers(words: list[str]) -> Iterator[str]:
 
 
 def _heredoc_effect(
-    words: list[str], previous: bool, launch: "_Launch",
-    descriptors: _InputRoutes, plan: _HeredocPlan,
+    words: list[str],
+    previous: bool,
+    launch: "_Launch",
+    descriptors: _InputRoutes,
+    plan: _HeredocPlan,
 ) -> tuple[bool, bool]:
     """Status of one simple command, and whether it ends the list like exit."""
     dirs = launch.dirs
@@ -2082,8 +2085,12 @@ def _heredoc_effect(
         )
         try:
             status = _run_text(
-                invoked[script_index], child, plan.depth + 1, [],
-                bind=True, persist_dir=True
+                invoked[script_index],
+                child,
+                plan.depth + 1,
+                [],
+                bind=True,
+                persist_dir=True,
             )
             return launch.detached or status, replacement
         finally:
@@ -2192,8 +2199,10 @@ def _heredoc_simple(
     redirects = _InputRedirects(dict(dirs.input_fds))
     while index < len(tokens):
         token = tokens[index]
-        if token in _WORD_STOP or token in terminators or (
-            closing is not None and token == closing
+        if (
+            token in _WORD_STOP
+            or token in terminators
+            or (closing is not None and token == closing)
         ):
             break
         if _is_redirect(token, literals):
@@ -2206,13 +2215,17 @@ def _heredoc_simple(
                 known=dirs.assignments,
             )
             continue
+        array = _take_array_assignment(tokens, index, literals)
+        if array is not None:
+            token, index = array
+        else:
+            index += 1
         raw.append(token)
         word = _restore_command_word(
             token, literals, _expand_names(token, dirs.assignments)
         )
         if words or not _ASSIGN_PREFIX.match(word):
             words.append(word)
-        index += 1
     if not keep:
         return index, True, [], False
     function = bool(words and words[0] in dirs.functions)
@@ -2236,9 +2249,17 @@ def _heredoc_simple(
             replace(scope, files=dict(scope.files)) if scope is not None else None
         )
         try:
-            status = _run_substitutions(
-                tokens[start:index], literals, dirs, plan.depth, [], commandless=True
-            ) or redirects.replaces_stdin
+            status = (
+                _run_substitutions(
+                    tokens[start:index],
+                    literals,
+                    dirs,
+                    plan.depth,
+                    [],
+                    commandless=True,
+                )
+                or redirects.replaces_stdin
+            )
         finally:
             _SCOPE.reset(scope_token)
     elif (script_fd := _shell_script_fd(words, launch)) is not None:
@@ -2411,7 +2432,12 @@ def _heredoc_keyword(
             if not redirects.failed:
                 dirs.input_fds = redirects.routes
     result = _heredoc_keyword_body(
-        tokens, index, literals, plan, counter, dirs,
+        tokens,
+        index,
+        literals,
+        plan,
+        counter,
+        dirs,
         keep=keep and (redirects is None or not redirects.failed),
     )
     if result is None:
@@ -2547,7 +2573,10 @@ def _heredoc_keyword_body(
         if index < len(tokens) and tokens[index] == "in":
             saw_in = True
             index += 1
-            while index < len(tokens) and tokens[index] not in _LIST_END | {"do", "done"}:
+            while index < len(tokens) and tokens[index] not in _LIST_END | {
+                "do",
+                "done",
+            }:
                 words.append(tokens[index])
                 index += 1
             if index < len(tokens) and tokens[index] in {";", "\n"}:
@@ -2574,7 +2603,11 @@ def _heredoc_keyword_body(
         actions = body_actions if words else []
         return index, True if not words else body_ok, actions
     if token == "case" and _compound_ahead(tokens, index, "esac"):
-        subject = _restore_command_word(tokens[index + 1], literals) if index + 1 < len(tokens) else ""
+        subject = (
+            _restore_command_word(tokens[index + 1], literals)
+            if index + 1 < len(tokens)
+            else ""
+        )
         index += 2
         if index < len(tokens) and tokens[index] == "in":
             index += 1
@@ -2592,7 +2625,9 @@ def _heredoc_keyword_body(
                 index += 1
             if index < len(tokens) and tokens[index] == ")":
                 index += 1
-            hit = (not matched) and any(_case_match(subject, pattern) for pattern in patterns)
+            hit = (not matched) and any(
+                _case_match(subject, pattern) for pattern in patterns
+            )
             index, arm_ok, arm_actions = _heredoc_commands(
                 tokens,
                 index,
@@ -2679,11 +2714,7 @@ def _heredoc_commands(
             index, _descriptors = _heredoc_redirect_suffix(
                 tokens, index + 1, literals, counter
             )
-            ok = (
-                _arithmetic_succeeds([arithmetic], stage_dirs)
-                if executes
-                else True
-            )
+            ok = _arithmetic_succeeds([arithmetic], stage_dirs) if executes else True
         elif token in {"(", "{"}:
             index, ok, actions = _heredoc_group(
                 tokens,
@@ -2740,7 +2771,7 @@ def _heredoc_commands(
                     dirs.shopt_options = stage_dirs.shopt_options
                     dirs.set_options = stage_dirs.set_options
                     if term != "&":
-                        dirs.readonly_variables = stage_dirs.readonly_variables
+                        dirs.variables = stage_dirs.variables
                         dirs.local_variables = stage_dirs.local_variables
                         if lastpipe:
                             _restore_pipeline_stdin(
@@ -2840,8 +2871,7 @@ def _fold_printf_substitution(
         )
     # ``</dev/null printf`` and ``0</dev/null printf`` still run printf.
     if not candidate and (
-        head[:1] in "<>"
-        or re.match(r"[0-9]+(?:<<<|<<|<>|<&|<|>>|>\||>&|>)", head)
+        head[:1] in "<>" or re.match(r"[0-9]+(?:<<<|<<|<>|<&|<|>>|>\||>&|>)", head)
     ):
         candidate = True
     if not candidate:
@@ -2977,11 +3007,14 @@ def _expand_printf_subs(
             continue
         while conditions and index >= conditions[-1][0]:
             conditions.pop()
-        if char == "$" and folded_statuses is not None:
-            if (parameter := _CONDITIONAL_PARAMETER.match(value, index)) and (
-                end := _parameter_end(value, parameter.end(), '"' if double else "")
-            ) is not None:
-                conditions.append((end, (parameter[1], parameter[2], parameter[3])))
+        if (
+            char == "$"
+            and folded_statuses is not None
+            and (parameter := _CONDITIONAL_PARAMETER.match(value, index))
+            and (end := _parameter_end(value, parameter.end(), '"' if double else ""))
+            is not None
+        ):
+            conditions.append((end, (parameter[1], parameter[2], parameter[3])))
         if value.startswith("$(", index):
             end = _balanced_paren(value, index + 1)
             if end is not None:
@@ -2989,9 +3022,7 @@ def _expand_printf_subs(
                 # toggle the quotes that surround this substitution.
                 original_body = value[index + 2 : end - 1]
                 body = _expand_printf_subs(original_body, allow_absolute=allow_absolute)
-                folded = _fold_printf_substitution(
-                    body, allow_absolute=allow_absolute
-                )
+                folded = _fold_printf_substitution(body, allow_absolute=allow_absolute)
                 if folded is not None:
                     output, suffix = folded
                     spliced, pending = _splice_printf(
@@ -3047,7 +3078,7 @@ def _expand_printf_subs(
 
 def _quote_expansion(value: str, double_quoted: bool) -> str:
     if double_quoted:
-        return re.sub(r'([\\$"`])', r'\\\1', value)
+        return re.sub(r'([\\$"`])', r"\\\1", value)
     # A digit produced by expansion is a word even when it precedes a redirect.
     if value.isascii() and value.isdecimal():
         return f"'{value}'"
@@ -3068,9 +3099,8 @@ def _expand_braces_and_classes(value: str) -> str:
     while index < len(value):
         char = value[index]
         arithmetic = (
-            (char == "$" and quote != "'" and value.startswith("$((", index))
-            or (char == "(" and not quote and value.startswith("((", index))
-        )
+            char == "$" and quote != "'" and value.startswith("$((", index)
+        ) or (char == "(" and not quote and value.startswith("((", index))
         if arithmetic and (end := _arithmetic_end(value, index + (char == "$"))):
             index = end
             continue
@@ -3131,9 +3161,7 @@ def _textual_expansions(
     )
 
 
-def _expand_default(
-    name: str, word: str, known: _Assignments, *, colon: bool
-) -> str:
+def _expand_default(name: str, word: str, known: _Assignments, *, colon: bool) -> str:
     """Value of ``${name:-word}`` or ``${name-word}``.
 
     A name absent from the assignment table is unset. An empty string is null:
@@ -3347,8 +3375,10 @@ def _guard_parameter_names(text: str) -> str:
                 single = False
             index += 1
             continue
-        if char == "\\" and index + 1 < length and (
-            not double or text[index + 1] in "\"\\$`"
+        if (
+            char == "\\"
+            and index + 1 < length
+            and (not double or text[index + 1] in '"\\$`')
         ):
             parts.append(text[index : index + 2])
             index += 2
@@ -3451,8 +3481,10 @@ def _protect_shell_literals(
             index += 2
             continue
         if capture_substitutions and quote != "'":
-            if syntax_only and text.startswith("${", index) and (
-                _parameter_end(text, index + 2, quote) is None
+            if (
+                syntax_only
+                and text.startswith("${", index)
+                and (_parameter_end(text, index + 2, quote) is None)
             ):
                 raise _InvalidShellSyntax(text[index:])
             if not quote and word_start and text.startswith("((", index):
@@ -3477,13 +3509,14 @@ def _protect_shell_literals(
                 substitution_end = _parameter_end(text, conditional.end(), quote)
                 expansion_type = _ConditionalParameter
                 if substitution_end is not None and not any(
-                    marker in text[conditional.end():substitution_end]
+                    marker in text[conditional.end() : substitution_end]
                     for marker in _SUBSTITUTION_OPENERS
                 ):
                     substitution_end = None
-            elif text.startswith("$((", index) and (
-                substitution_end := _arithmetic_end(text, index + 1)
-            ) is not None:
+            elif (
+                text.startswith("$((", index)
+                and (substitution_end := _arithmetic_end(text, index + 1)) is not None
+            ):
                 expansion = "$((...))"
                 expansion_type = _ArithmeticExpansion
             elif text.startswith("$(", index):
@@ -3526,8 +3559,10 @@ def _protect_shell_literals(
                 parts.append(literal_quote)
         elif char == "#":
             char = protected[char]
-        elif char in braces and word_start and (
-            index + 1 == len(text) or text[index + 1] in _SHELL_WORD_BREAKS
+        elif (
+            char in braces
+            and word_start
+            and (index + 1 == len(text) or text[index + 1] in _SHELL_WORD_BREAKS)
         ):
             # Only an unquoted standalone brace can delimit a command group.
             char = braces[char]
@@ -3561,10 +3596,14 @@ def _protect_shell_literals(
                 parts.append(f" {placeholder} ")
                 index = redirect.end()
                 continue
-        if not quote and syntax_offsets is not None and (
-            (char == "(" and word_start)
-            or char == ";"
-            or text.startswith(("&&", "||"), index)
+        if (
+            not quote
+            and syntax_offsets is not None
+            and (
+                (char == "(" and word_start)
+                or char == ";"
+                or text.startswith(("&&", "||"), index)
+            )
         ):
             syntax_offsets.append(index)
         parts.append(char)
@@ -3641,7 +3680,7 @@ def _word_substitutions(
                 conditional[1], conditional[2], conditional[3], known
             ):
                 continue
-            body = expansion.source[conditional.end():-1]
+            body = expansion.source[conditional.end() : -1]
             quote = expansion.quote
         word, nested = _protect_shell_literals(
             body,
@@ -3663,6 +3702,32 @@ def _is_redirect(word: str, literals: dict[str, str]) -> bool:
         or word == "&>>"
         or isinstance(literals.get(word), _DescriptorRedirect)
     )
+
+
+def _take_array_assignment(
+    tokens: list[str], index: int, literals: dict[str, str], *, strict: bool = False
+) -> tuple[str, int] | None:
+    assignment = _ASSIGN_WORD.fullmatch(tokens[index])
+    if assignment is None or assignment[3] or index + 1 >= len(tokens):
+        return None
+    opener = tokens[index + 1]
+    if opener == "()":
+        return _ArrayAssignment(tokens[index] + opener), index + 2
+    if opener != "(":
+        return None
+    start = index + 2
+    for end in range(start, len(tokens)):
+        token = tokens[end]
+        if token == ")":
+            array = " ".join(tokens[start:end])
+            return _ArrayAssignment(f"{tokens[index]}({array})"), end + 1
+        if token in (_WORD_STOP - {"\n"}) | {"()", ";;", ";&", ";;&"} or _is_redirect(
+            token, literals
+        ):
+            break
+    if strict:
+        raise _InvalidShellSyntax(opener)
+    return None
 
 
 def _restore_command_word(
@@ -3750,9 +3815,7 @@ def _close_brace(braces: dict[str, str]) -> str:
     return braces.get("}", "}")
 
 
-def _skip_timing_prefix(
-    tokens: list[str], index: int, literals: dict[str, str]
-) -> int:
+def _skip_timing_prefix(tokens: list[str], index: int, literals: dict[str, str]) -> int:
     """Skip a leading ``time`` keyword and its optional ``-p`` and ``--``.
 
     ``time`` alone, with nothing after it, stays the command. The keyword does
@@ -3790,8 +3853,12 @@ def _pipeline_prefix(
 
 
 def _function_header(
-    tokens: list[str], index: int, braces: dict[str, str], literals: dict[str, str],
-    *, strict: bool = False,
+    tokens: list[str],
+    index: int,
+    braces: dict[str, str],
+    literals: dict[str, str],
+    *,
+    strict: bool = False,
 ) -> tuple[str, int] | None:
     brace = _open_brace(braces)
     keyword = tokens[index] == "function"
@@ -3855,6 +3922,87 @@ def _parse_arithmetic_piece(
     return _Piece("arith", [tokens[index]], redirects=redirects), end
 
 
+_CONDITIONAL_BINARY_OPERATORS = frozenset(
+    {
+        "=",
+        "==",
+        "!=",
+        "=~",
+        "<",
+        ">",
+        "-eq",
+        "-ne",
+        "-lt",
+        "-le",
+        "-gt",
+        "-ge",
+        "-nt",
+        "-ot",
+        "-ef",
+    }
+)
+_CONDITIONAL_UNARY_OPERATORS = frozenset(
+    {
+        "-a",
+        "-b",
+        "-c",
+        "-d",
+        "-e",
+        "-f",
+        "-g",
+        "-h",
+        "-k",
+        "-L",
+        "-N",
+        "-O",
+        "-G",
+        "-p",
+        "-r",
+        "-S",
+        "-s",
+        "-t",
+        "-u",
+        "-v",
+        "-w",
+        "-x",
+        "-z",
+        "-n",
+        "-o",
+        "-R",
+    }
+)
+
+
+def _conditional_end(tokens: list[str], opener: int) -> int:
+    """Find the closing conditional token and check binary operand positions."""
+    try:
+        end = tokens.index("]]", opener + 2)
+    except ValueError as error:
+        raise _InvalidShellSyntax(tokens[opener]) from error
+    expression = [token for token in tokens[opener + 1 : end] if token != "\n"]
+    index = 0
+    while index < len(expression):
+        while index < len(expression) and expression[index] in {"!", "("}:
+            index += 1
+        if index + 1 < len(expression):
+            left, operator = expression[index : index + 2]
+            if (
+                left not in _CONDITIONAL_UNARY_OPERATORS
+                and operator in _CONDITIONAL_BINARY_OPERATORS
+                and (
+                    index + 2 == len(expression)
+                    or expression[index + 2] in {"&&", "||", ")"}
+                )
+            ):
+                raise _InvalidShellSyntax(operator)
+        # Pattern and regex operands can contain punctuation tokens. Resume
+        # checking at the next logical operator, keeping those operands intact.
+        while index < len(expression) and expression[index] not in {"&&", "||"}:
+            index += 1
+        index += 1
+    return end + 1
+
+
 def _parse_function_piece(
     tokens: list[str],
     index: int,
@@ -3878,11 +4026,8 @@ def _parse_function_piece(
                 tokens, opener, depth + 1, braces, literals, closing, strict=True
             )
         elif token == "[[":
-            try:
-                end_index = tokens.index("]]", opener + 2)
-            except ValueError as error:
-                raise _InvalidShellSyntax(token) from error
-            parsed = _Piece("cmd", tokens[opener : end_index + 1]), end_index + 1
+            end_index = _conditional_end(tokens, opener)
+            parsed = _Piece("cmd", tokens[opener:end_index]), end_index
         else:
             parsed = _parse_arithmetic_piece(tokens, opener, literals, closing)
         if parsed is None:
@@ -3925,15 +4070,27 @@ def _parse_if_piece(
     clauses: list[tuple[list[tuple[str, _Pipeline]], list[tuple[str, _Pipeline]]]] = []
     while index < len(tokens):
         cond, index = _parse_list(
-            tokens, index, braces, literals, depth + 1, closing,
-            terminators=frozenset({"then", "fi"}), strict=strict,
+            tokens,
+            index,
+            braces,
+            literals,
+            depth + 1,
+            closing,
+            terminators=frozenset({"then", "fi"}),
+            strict=strict,
         )
         if index >= len(tokens) or tokens[index] != "then":
             return None
         index += 1
         body, index = _parse_list(
-            tokens, index, braces, literals, depth + 1, closing,
-            terminators=frozenset({"elif", "else", "fi"}), strict=strict,
+            tokens,
+            index,
+            braces,
+            literals,
+            depth + 1,
+            closing,
+            terminators=frozenset({"elif", "else", "fi"}),
+            strict=strict,
         )
         if strict and (not cond or not body):
             return None
@@ -3946,8 +4103,14 @@ def _parse_if_piece(
     if index < len(tokens) and tokens[index] == "else":
         index += 1
         alternate, index = _parse_list(
-            tokens, index, braces, literals, depth + 1, closing,
-            terminators=frozenset({"fi"}), strict=strict,
+            tokens,
+            index,
+            braces,
+            literals,
+            depth + 1,
+            closing,
+            terminators=frozenset({"fi"}),
+            strict=strict,
         )
         if strict and not alternate:
             return None
@@ -3976,15 +4139,27 @@ def _parse_loop_piece(
         return None
     index += 1
     cond, index = _parse_list(
-        tokens, index, braces, literals, depth + 1, closing,
-        terminators=frozenset({"do", "done"}), strict=strict,
+        tokens,
+        index,
+        braces,
+        literals,
+        depth + 1,
+        closing,
+        terminators=frozenset({"do", "done"}),
+        strict=strict,
     )
     if index >= len(tokens) or tokens[index] != "do":
         return None
     index += 1
     body, index = _parse_list(
-        tokens, index, braces, literals, depth + 1, closing,
-        terminators=frozenset({"done"}), strict=strict,
+        tokens,
+        index,
+        braces,
+        literals,
+        depth + 1,
+        closing,
+        terminators=frozenset({"done"}),
+        strict=strict,
     )
     if (
         index >= len(tokens)
@@ -4032,8 +4207,14 @@ def _parse_for_piece(
         return None
     index += 1
     body, index = _parse_list(
-        tokens, index, braces, literals, depth + 1, closing,
-        terminators=frozenset({"done"}), strict=strict,
+        tokens,
+        index,
+        braces,
+        literals,
+        depth + 1,
+        closing,
+        terminators=frozenset({"done"}),
+        strict=strict,
     )
     if index >= len(tokens) or tokens[index] != "done" or (strict and not body):
         return None
@@ -4077,8 +4258,14 @@ def _parse_case_piece(
             return None
         index += 1
         body, index = _parse_list(
-            tokens, index, braces, literals, depth + 1, closing,
-            terminators=frozenset({";;", ";&", ";;&", "esac"}), strict=strict,
+            tokens,
+            index,
+            braces,
+            literals,
+            depth + 1,
+            closing,
+            terminators=frozenset({";;", ";&", ";;&", "esac"}),
+            strict=strict,
         )
         term = ";;"
         if index < len(tokens) and tokens[index] in {";;", ";&", ";;&"}:
@@ -4138,6 +4325,16 @@ def _parse_pipeline(
         if token == "coproc":
             index += 1
             continue
+        if strict and token == "[[":
+            conditional_end = _conditional_end(tokens, index)
+            redirects, after = _take_trailing_redirects(
+                tokens, conditional_end, literals, closing
+            )
+            pieces.append(
+                _Piece("cmd", tokens[index:conditional_end], redirects=redirects)
+            )
+            index = after
+            continue
         parsed_arithmetic = _parse_arithmetic_piece(tokens, index, literals, closing)
         if parsed_arithmetic is not None:
             piece, index = parsed_arithmetic
@@ -4145,8 +4342,11 @@ def _parse_pipeline(
             continue
         if (
             token == "function"
-            or tokens[index + 1 : index + 2] == ["()"]
-            or strict and tokens[index + 1 : index + 3] == ["(", ")"]
+            or not _ASSIGN_WORD.fullmatch(token)
+            and tokens[index + 1 : index + 2] == ["()"]
+            or strict
+            and tokens[index + 1 : index + 3] == ["(", ")"]
+            and not _ASSIGN_WORD.fullmatch(token)
         ):
             parsed_fn = _parse_function_piece(
                 tokens,
@@ -4174,17 +4374,16 @@ def _parse_pipeline(
             if strict:
                 raise _InvalidShellSyntax(token)
         if strict and token in {
-            "then", "elif", "else", "fi", "do", "done", "esac", _close_brace(braces)
+            "then",
+            "elif",
+            "else",
+            "fi",
+            "do",
+            "done",
+            "esac",
+            _close_brace(braces),
         }:
             raise _InvalidShellSyntax(token)
-        if strict and token == "(" and pieces and pieces[-1].kind == "cmd":
-            assignment = _ASSIGN_WORD.fullmatch(pieces[-1].words[-1])
-            if assignment is not None and not assignment[3]:
-                try:
-                    index = tokens.index(")", index + 1) + 1
-                except ValueError as error:
-                    raise _InvalidShellSyntax(token) from error
-                continue
         brace_group = token == _open_brace(braces)
         if token == "(" or brace_group:
             end = _close_brace(braces) if brace_group else ")"
@@ -4213,11 +4412,20 @@ def _parse_pipeline(
         while (
             index < len(tokens)
             and tokens[index] not in _WORD_STOP
-            and (tokens[index] not in terminators
-                 or strict and words and tokens[index] not in {";;", ";&", ";;&"})
+            and (
+                tokens[index] not in terminators
+                or strict
+                and words
+                and tokens[index] not in {";;", ";&", ";;&"}
+            )
         ):
-            words.append(tokens[index])
-            index += 1
+            array = _take_array_assignment(tokens, index, literals, strict=strict)
+            if array is None:
+                words.append(tokens[index])
+                index += 1
+            else:
+                word, index = array
+                words.append(word)
         if words:
             if strict:
                 source = iter(words)
@@ -4306,7 +4514,7 @@ def _command_succeeds(invoked: list[str], builtin: list[str], dirs: "_Dirs") -> 
             return _apply_set_options(arguments, dirs)
         return _apply_shopt_options(arguments, dirs)
     if builtin and builtin[0] in {"declare", "local", "readonly", "typeset", "unset"}:
-        _note_variable_attributes(builtin, dirs)
+        return _note_variable_attributes(builtin, dirs)
     if not invoked:
         return True
     program = posixpath.basename(invoked[0]).lower()
@@ -4345,49 +4553,74 @@ def _apply_shopt_options(arguments: list[str], dirs: "_Dirs") -> bool:
     return ok
 
 
-def _note_variable_attributes(builtin: list[str], dirs: "_Dirs") -> None:
+def _note_variable_attributes(builtin: list[str], dirs: "_Dirs") -> bool:
     words = [builtin[i] for i in _argument_indexes(builtin, {})]
     program = words[0]
+    ok = True
     if program == "unset":
         parsed = _wrapper_options(words, dict.fromkeys(("-f", "-n", "-v"), False))
         if parsed is not None and "-f" not in parsed[1]:
-            dirs.associative_arrays.difference_update(
-                name for name in words[parsed[0] :] if not dirs.is_readonly(name)
-            )
-        return
+            for word in words[parsed[0] :]:
+                destination = _READ_DESTINATION.fullmatch(word)
+                if destination is None:
+                    continue
+                name = destination[1]
+                if "-n" not in parsed[1]:
+                    name = dirs.reference_name(name)
+                scope = dirs.variable_scope(name)
+                if scope.get(name, _VariableAttributes()).readonly:
+                    ok = False
+                elif destination[2] is None:
+                    if scope is dirs.variables:
+                        scope.pop(name, None)
+                    else:
+                        scope[name] = _VariableAttributes()
+                    dirs.associative_arrays.discard(name)
+        return ok
     flags = "aAfp" if program == "readonly" else "aAfFgIilnprtux"
     parsed = _wrapper_options(
         words, dict.fromkeys(("-" + flag for flag in flags), False)
     )
     if parsed is None:
-        return
+        return True
     index, options = parsed
     if options.keys() & {"-f", "-F"} or ("-p" in options and program != "readonly"):
-        return
+        return True
     if program == "local" and not dirs.in_function:
-        return
+        return True
     readonly = program == "readonly" or "-r" in options
     for word in words[index:]:
-        name = word.partition("=")[0].removesuffix("+")
+        name, equals, value = word.partition("=")
+        name = name.removesuffix("+")
         if program != "readonly" and (destination := _READ_DESTINATION.fullmatch(name)):
             name = destination[1]
         if not _VARIABLE_NAME.fullmatch(name):
             continue
         if dirs.local_variables and program != "readonly" and "-g" not in options:
-            if name in dirs.readonly_variables:
+            scope = dirs.local_variables[-1]
+            if dirs.variables.get(name, _VariableAttributes()).readonly:
+                ok = False
                 continue
-            local = dirs.local_variables[-1]
-            local[name] = local.get(name, False) or readonly
-        elif readonly:
-            scopes = dirs.local_variables if program == "readonly" else []
-            for local in reversed(scopes):
-                if name in local:
-                    local[name] = True
-                    break
-            else:
-                dirs.readonly_variables.add(name)
+            if name not in scope:
+                inherit = "-I" in options or "localvar_inherit" in dirs.shopt_options
+                scope[name] = _VariableAttributes(
+                    readonly=inherit and dirs.variable_attributes(name).readonly
+                )
+        else:
+            if "-n" not in options:
+                name = dirs.reference_name(name)
+            scope = dirs.variables if "-g" in options else dirs.variable_scope(name)
+        attributes = scope.get(name, _VariableAttributes())
+        if attributes.readonly and (equals or "-n" in options):
+            ok = False
+            continue
+        reference = attributes.reference
+        if "-n" in options and equals:
+            reference = value if _VARIABLE_NAME.fullmatch(value) else None
+        scope[name] = _VariableAttributes(attributes.readonly or readonly, reference)
         if "-A" in options:
             dirs.associative_arrays.add(name)
+    return ok
 
 
 def _short_shell_flags(option: str) -> str:
@@ -4418,11 +4651,26 @@ def _apply_bash_flags(
             if flag == "D":
                 settings["dump_strings"] = True
             name = {
-                "a": "allexport", "b": "notify", "e": "errexit", "f": "noglob",
-                "h": "hashall", "k": "keyword", "m": "monitor", "n": "noexec",
-                "p": "privileged", "s": "stdin", "t": "onecmd", "u": "nounset",
-                "v": "verbose", "x": "xtrace", "B": "braceexpand", "C": "noclobber",
-                "E": "errtrace", "H": "histexpand", "P": "physical", "T": "functrace",
+                "a": "allexport",
+                "b": "notify",
+                "e": "errexit",
+                "f": "noglob",
+                "h": "hashall",
+                "k": "keyword",
+                "m": "monitor",
+                "n": "noexec",
+                "p": "privileged",
+                "s": "stdin",
+                "t": "onecmd",
+                "u": "nounset",
+                "v": "verbose",
+                "x": "xtrace",
+                "B": "braceexpand",
+                "C": "noclobber",
+                "E": "errtrace",
+                "H": "histexpand",
+                "P": "physical",
+                "T": "functrace",
                 "c": "command",
             }.get(flag)
             if name is not None:
@@ -4475,9 +4723,7 @@ def _absorb_words(
         if wrapper == "command":
             while (
                 cursor < len(arguments)
-                and literals.get(
-                    words[arguments[cursor]], words[arguments[cursor]]
-                )
+                and literals.get(words[arguments[cursor]], words[arguments[cursor]])
                 == "-p"
             ):
                 cursor += 1
@@ -4527,8 +4773,10 @@ def _absorb_words(
             break
         name, operator, value = match.groups()
         raw = _expand_names(value, known)
-        if "$" not in raw and "`" not in raw and not any(
-            _word_substitutions([raw], literals)
+        if (
+            "$" not in raw
+            and "`" not in raw
+            and not any(_word_substitutions([raw], literals))
         ):
             prefix = (known.get(name) or "") if operator == "+=" else ""
             known[name] = prefix + _restore_shell_word(raw, literals)
@@ -4604,8 +4852,10 @@ def _mask_process_substitutions(value: str) -> str:
                 single = False
             index += 1
             continue
-        if char == "\\" and index + 1 < length and (
-            not double or value[index + 1] in '\\"\n'
+        if (
+            char == "\\"
+            and index + 1 < length
+            and (not double or value[index + 1] in '\\"\n')
         ):
             parts.append(value[index : index + 2])
             if value[index + 1] != "\n":
@@ -4903,9 +5153,7 @@ def _unwrap_env(
             if any(not _launcher_signal(name, allow_zero=False) for name in names):
                 return None, "", True
             if option != "--block-signal":
-                invalid_disposition |= any(
-                    _uncatchable_signal(name) for name in names
-                )
+                invalid_disposition |= any(_uncatchable_signal(name) for name in names)
         elif option == "--split-string":
             splits += 1
             if splits > _NESTED_SHELL_DEPTH:
@@ -5758,6 +6006,12 @@ def _copy_pairs(invoked: list[str]) -> Iterator[tuple[str, str]]:
         yield source, destination
 
 
+@dataclass(frozen=True)
+class _VariableAttributes:
+    readonly: bool = False
+    reference: str | None = None
+
+
 @dataclass
 class _Dirs:
     cwd: str
@@ -5767,12 +6021,10 @@ class _Dirs:
     assignments: _Assignments = _field(default_factory=dict)
     status: bool = True
     associative_arrays: set[str] = _field(default_factory=set)
-    readonly_variables: set[str] = _field(default_factory=set)
-    local_variables: list[dict[str, bool]] = _field(default_factory=list)
+    variables: dict[str, _VariableAttributes] = _field(default_factory=dict)
+    local_variables: list[dict[str, _VariableAttributes]] = _field(default_factory=list)
     exit_status: bool | None = None
-    functions: dict[str, tuple[_Piece, dict[str, str]]] = _field(
-        default_factory=dict
-    )
+    functions: dict[str, tuple[_Piece, dict[str, str]]] = _field(default_factory=dict)
     in_function: bool = False
     abort_shell: bool = False
     pipefail: bool = False
@@ -5787,12 +6039,29 @@ class _Dirs:
     heredoc_literals: dict[str, str] = _field(default_factory=dict)
     input_fds: _InputRoutes = _field(default_factory=dict)
 
-    def is_readonly(self, name: str) -> bool:
+    def variable_scope(self, name: str) -> dict[str, _VariableAttributes]:
         """Look up the attribute in the innermost declaring function first."""
         for local in reversed(self.local_variables):
             if name in local:
-                return local[name]
-        return name in self.readonly_variables
+                return local
+        return self.variables
+
+    def variable_attributes(self, name: str) -> _VariableAttributes:
+        return self.variable_scope(name).get(name, _VariableAttributes())
+
+    def reference_name(self, name: str) -> str:
+        """Follow known literal name references while bounding circular chains."""
+        visited: set[str] = set()
+        while name not in visited:
+            target = self.variable_attributes(name).reference
+            if target is None:
+                break
+            visited.add(name)
+            name = target
+        return name
+
+    def is_readonly(self, name: str) -> bool:
+        return self.variable_attributes(self.reference_name(name)).readonly
 
 
 def _resolve_path(value: str, cwd: str) -> str:
@@ -5854,7 +6123,7 @@ def _copy_dirs(dirs: _Dirs) -> _Dirs:
         dict(dirs.assignments),
         dirs.status,
         associative_arrays=set(dirs.associative_arrays),
-        readonly_variables=set(dirs.readonly_variables),
+        variables=dict(dirs.variables),
         local_variables=[dict(local) for local in dirs.local_variables],
         functions=dict(dirs.functions),
         in_function=dirs.in_function,
@@ -5876,7 +6145,7 @@ def _child_shell_dirs(dirs: _Dirs, invoked: list[str], cwd: str) -> _Dirs:
     child.status = True
     child.input_fds.clear()
     child.associative_arrays.clear()
-    child.readonly_variables.clear()
+    child.variables.clear()
     child.local_variables.clear()
     child.in_function = False
     arguments = [invoked[i] for i in _argument_indexes(invoked, {})]
@@ -6009,9 +6278,7 @@ def _hybrid_word(token: str, literals: dict[str, str]) -> str:
         return word
     if cursor < len(token):
         parts.append(shlex.quote(_restore_shell_word(token[cursor:], literals)))
-    return _HybridWord(
-        word, "".join(parts), unquoted_expansion=unquoted_expansion
-    )
+    return _HybridWord(word, "".join(parts), unquoted_expansion=unquoted_expansion)
 
 
 def _hybrid_command_words(
@@ -6035,9 +6302,7 @@ def _hybrid_command_words(
                 or any(char in target for char in _SHELL_PUNCTUATION + "`")
             ):
                 return None
-            _append_redirect(
-                redirects, operator, _hybrid_word(target, literals)
-            )
+            _append_redirect(redirects, operator, _hybrid_word(target, literals))
         else:
             if any(char in token for char in _SHELL_PUNCTUATION + "`") or any(
                 not expansion.quote
@@ -6259,7 +6524,10 @@ def _hybrid_argv(
             break
         operand_count = len(operands)
         end = _argv_redirect(
-            items, script_start, redirects, operands if reader else None,
+            items,
+            script_start,
+            redirects,
+            operands if reader else None,
             allow_missing_target=allow_missing_target,
         )
         if end != script_start:
@@ -6271,8 +6539,10 @@ def _hybrid_argv(
         item, end = _take_continued_entry(items, script_start)
         text = _without_leading_shell_noops(item)
         if (
-            (reader or redirects) and ("\\\n" in item or "\\\r\n" in item)
-            or redirects and any(marker in item for marker in _SUBSTITUTION_OPENERS)
+            (reader or redirects)
+            and ("\\\n" in item or "\\\r\n" in item)
+            or redirects
+            and any(marker in item for marker in _SUBSTITUTION_OPENERS)
         ):
             protected, literals = _protect_shell_literals(
                 _expand_printf_subs(_expand_ansi_c(text)), capture_substitutions=True
@@ -6298,9 +6568,11 @@ def _hybrid_argv(
                 tokenized_operands = True
                 script_start = end
                 continue
-        if len(text.split(maxsplit=1)) == 2 or any(
-            marker in text for marker in ("'", '"', "&&", "||")
-        ) or (unquoted_head_target and not _single_shell_word(text)):
+        if (
+            len(text.split(maxsplit=1)) == 2
+            or any(marker in text for marker in ("'", '"', "&&", "||"))
+            or (unquoted_head_target and not _single_shell_word(text))
+        ):
             item_words, item_tokens = _hybrid_words(text)
             if operands and _hybrid_tail_is_script(item_words, item_tokens):
                 break
@@ -6348,9 +6620,13 @@ def _hybrid_argv(
     if _hybrid_script_head(operand_words) in _READERS:
         return None
     # An absolute executable in a system directory starts its own script.
-    if len(second) == 2 and head.startswith("/") and (
-        posixpath.basename(head) in _READERS
-        or posixpath.dirname(head) in _SYSTEM_EXECUTABLE_DIRS
+    if (
+        len(second) == 2
+        and head.startswith("/")
+        and (
+            posixpath.basename(head) in _READERS
+            or posixpath.dirname(head) in _SYSTEM_EXECUTABLE_DIRS
+        )
     ):
         return None
     path_or_option = head.startswith("-") or "/" in head
@@ -6475,7 +6751,8 @@ def _command_runs(
                 head[0] = _without_leading_shell_noops(head[0])
             hybrid = (
                 _hybrid_argv([*head, operand], allow_missing_target=True)
-                if head else None
+                if head
+                else None
             )
             if hybrid is None and head:
                 # A leading redirect can precede both the nested field and the
@@ -6483,7 +6760,8 @@ def _command_runs(
                 prefix = [*head, operand]
                 if _argv_redirect_prefix(prefix, []) == len(prefix):
                     remaining = [
-                        value for pos, value in entries[current_start:]
+                        value
+                        for pos, value in entries[current_start:]
                         if commands_before[pos + 1] > commands_before[pos]
                         or _hash_argv_path(value)
                     ]
@@ -6505,9 +6783,9 @@ def _hybrid_lines(value: str) -> list[str]:
     lines: list[str] = []
     start = 0
     for match in re.finditer(r"(\\*)\r?\n", value):
-        if len(match[1]) % 2 and not _shell_noop_line(value[start:match.start()]):
+        if len(match[1]) % 2 and not _shell_noop_line(value[start : match.start()]):
             continue
-        lines.append(value[start:match.end()].removesuffix("\n").removesuffix("\r"))
+        lines.append(value[start : match.end()].removesuffix("\n").removesuffix("\r"))
         start = match.end()
     lines.append(value[start:])
     return lines
@@ -6551,7 +6829,8 @@ def _join_split_groups(entries: list[tuple[int, str]]) -> Iterator[tuple[int, st
             )
             opening = next(
                 (
-                    offset for offset in syntax
+                    offset
+                    for offset in syntax
                     if value[offset] == "(" and _balanced_paren(value, offset) is None
                 ),
                 None,
@@ -6575,9 +6854,7 @@ def _split_continued_redirects(
     start = 0
     while start < len(entries):
         position, value = entries[start]
-        if not (
-            _continues_shell_line(value) or "\\\n" in value or "\\\r\n" in value
-        ):
+        if not (_continues_shell_line(value) or "\\\n" in value or "\\\r\n" in value):
             yield position, value
             start += 1
             continue
@@ -6586,9 +6863,7 @@ def _split_continued_redirects(
         _protect_shell_literals(
             target, capture_substitutions=True, syntax_offsets=syntax
         )
-        boundary = next(
-            (offset for offset in syntax if target[offset] in ";&|"), None
-        )
+        boundary = next((offset for offset in syntax if target[offset] in ";&|"), None)
         if boundary is not None:
             prefix = target[:boundary]
             previous = items[start - 1].rstrip() if start else ""
@@ -6658,9 +6933,7 @@ def _command_run_groups(
             or (index >= len(packed) and _hash_argv_path(line))
         ]
         hybrid = (
-            _hybrid_argv([line for _, line in operands])
-            if len(operands) >= 2
-            else None
+            _hybrid_argv([line for _, line in operands]) if len(operands) >= 2 else None
         )
         if hybrid is None or not (
             first_command
@@ -6669,7 +6942,8 @@ def _command_run_groups(
             or (hybrid[1] and _leading_list_operator(hybrid[1][0]))
         ):
             if plain_argv and (
-                first_command or guarded
+                first_command
+                or guarded
                 or posixpath.basename(executable) in _HYBRID_READERS
             ):
                 argv = [executable, *(item for _, item in rest)]
@@ -6879,7 +7153,8 @@ def _shell_launcher_tail(value: str, tail: list[str]) -> tuple[int, list[str]]:
     option_end = max(0, script - len(prefix) + 1) if script is not None else end
     end = next(
         (
-            index for index, item in enumerate(tail[:option_end])
+            index
+            for index, item in enumerate(tail[:option_end])
             if _leading_list_operator(item)
         ),
         end,
@@ -7387,8 +7662,10 @@ def _separate_control_tokens(tokens: list[str]) -> list[str]:
     separated: list[str] = []
     for token in tokens:
         parts = [token]
-        if len(token) > 1 and all(char in _SHELL_PUNCTUATION for char in token) and (
-            "\n" in token or re.search(r"\)[);&|<>]|[;&|][()]", token)
+        if (
+            len(token) > 1
+            and all(char in _SHELL_PUNCTUATION for char in token)
+            and ("\n" in token or re.search(r"\)[);&|<>]|[;&|][()]", token))
         ):
             parts = re.findall(
                 r";;&|;;|;&|&&|\|\||\|&|&>>?|<<<|<<|<>|<&|>>|>\||>&|[();&|<>\n]", token
@@ -7414,7 +7691,8 @@ def _shell_syntax_ok(value: str, depth: int = 0) -> bool:
             return False
         tokens = _separate_control_tokens(words)
         braces = {
-            brace: token for token, brace in literals.items()
+            brace: token
+            for token, brace in literals.items()
             if token.endswith(("brace{\0", "brace}\0"))
         }
         _, after = _parse_list(tokens, 0, braces, literals, strict=True)
@@ -7468,7 +7746,9 @@ def _run_text(
     if folded:
         literals.update(folded)
     literals.update(dirs.heredoc_literals)
-    braces = {literal: token for token, literal in literals.items() if literal in {"{", "}"}}
+    braces = {
+        literal: token for token, literal in literals.items() if literal in {"{", "}"}
+    }
     items, _index = _parse_list(_separate_control_tokens(tokens), 0, braces, literals)
     return _run_list(
         items, dirs, depth, out, literals, persist_dir=persist_dir, bind=bind
@@ -7544,8 +7824,10 @@ def _literal_group_noops(
     literals: dict[str, str],
     known: _Assignments,
 ) -> bool:
-    if commands and len(commands) == len(stages) and all(
-        piece.kind == "cmd" for piece in stages
+    if (
+        commands
+        and len(commands) == len(stages)
+        and all(piece.kind == "cmd" for piece in stages)
     ):
         # The implicit 2>&1 added for |& does not open a file.
         return all(
@@ -7557,9 +7839,7 @@ def _literal_group_noops(
             )
             for (words, _), piece in zip(commands, stages, strict=True)
         )
-    return len(commands) == 1 and _literal_noop(
-        commands[0][0], [], literals, known
-    )
+    return len(commands) == 1 and _literal_noop(commands[0][0], [], literals, known)
 
 
 def _literal_noop(
@@ -7571,7 +7851,7 @@ def _literal_noop(
         return False
     operands = body[1:]
     if operands and tokens:
-        operands = [_expand_names(word, known) for word in tokens[-len(operands):]]
+        operands = [_expand_names(word, known) for word in tokens[-len(operands) :]]
     remaining = iter(operands)
     for word in remaining:
         operator = literals.get(word, word)
@@ -7744,7 +8024,7 @@ def _indexed_array_index(name: str, index: int, assignments: _Assignments) -> in
         return index
     prefix = f"{name}["
     highest = max(
-        (int(key[len(prefix):-1]) for key in assignments if key.startswith(prefix)),
+        (int(key[len(prefix) : -1]) for key in assignments if key.startswith(prefix)),
         default=-1 if assignments.get(name) is None else 0,
     )
     return highest + 1 + index
@@ -7811,11 +8091,7 @@ def _eval_arith(
         value: int | str
         prefix = op in {"++", "--"}
         following = peek() if prefix else None
-        if (
-            following is not None
-            and following[2]
-            and not following[2].startswith("$")
-        ):
+        if following is not None and following[2] and not following[2].startswith("$"):
             operand = expression(16, active)
             value = store(
                 operand,
@@ -7960,7 +8236,7 @@ def _run_user_function(
     ok = _run_list(
         definition.body, fork, depth + 1, out, literals, persist_dir=True, bind=True
     )
-    dirs.readonly_variables = fork.readonly_variables
+    dirs.variables = fork.variables
     dirs.local_variables = fork.local_variables[:-1]
     if fork.abort_shell:
         dirs.abort_shell = True
@@ -8011,8 +8287,13 @@ def _run_compound(
                 )
         if piece.alternate:
             return _run_list(
-                piece.alternate, dirs, depth, out, literals,
-                persist_dir=persist_dir, bind=bind,
+                piece.alternate,
+                dirs,
+                depth,
+                out,
+                literals,
+                persist_dir=persist_dir,
+                bind=bind,
             )
         # No condition was true and there is no else. Bash returns 0.
         return True
@@ -8048,8 +8329,13 @@ def _run_compound(
             shown = [_shown_word(pattern, literals, dirs) for pattern in patterns]
             if matched or any(_case_match(subject, pattern) for pattern in shown):
                 status = _run_list(
-                    body, dirs, depth, out, literals,
-                    persist_dir=persist_dir, bind=bind,
+                    body,
+                    dirs,
+                    depth,
+                    out,
+                    literals,
+                    persist_dir=persist_dir,
+                    bind=bind,
                 )
                 matched = True
                 if term != ";&":
@@ -8154,10 +8440,14 @@ def _run_pipeline(
             if multi and not piece.pipe_stderr and words:
                 stdout, stderr = _output_routes(words)
                 # Only record stderr when the group's stdout still goes to the pipe.
-                if stderr and stdout is None and not any(
-                    option in {"&>>", ">&"}
-                    and not isinstance(option, _DescriptorRedirect)
-                    for option in words[::2]
+                if (
+                    stderr
+                    and stdout is None
+                    and not any(
+                        option in {"&>>", ">&"}
+                        and not isinstance(option, _DescriptorRedirect)
+                        for option in words[::2]
+                    )
                 ):
                     group_stderr = stderr
             for option, value in zip(words[::2], words[1::2], strict=True):
@@ -8184,8 +8474,12 @@ def _run_pipeline(
                 )
             finally:
                 _restore_group_routes(group_dirs, inherited, redirects)
-            if group_stderr and body_stages is not None and not _literal_group_noops(
-                body_stages, out[previous:], literals, group_dirs.assignments
+            if (
+                group_stderr
+                and body_stages is not None
+                and not _literal_group_noops(
+                    body_stages, out[previous:], literals, group_dirs.assignments
+                )
             ):
                 # The group opens its stderr file before the body runs.
                 out.insert(
@@ -8399,11 +8693,13 @@ def _run_simple(
                     start = next(_argument_indexes(tokens, literals), len(args))
                     # Keep outer redirect evidence when reparsing the eval body.
                     for index, token in enumerate(tokens[:-1]):
-                        if (
-                            args[index]
-                            in _WRITE_REDIRECTS | {"&>>", "<", "<>", "<<", "<<<"}
-                            and _is_redirect(token, literals)
-                        ):
+                        if args[index] in _WRITE_REDIRECTS | {
+                            "&>>",
+                            "<",
+                            "<>",
+                            "<<",
+                            "<<<",
+                        } and _is_redirect(token, literals):
                             args[index + 1] = shlex.quote(args[index + 1])
                 else:
                     while start + 1 < len(args) and _is_redirect(args[start], {}):
@@ -8424,15 +8720,23 @@ def _run_simple(
             elif program == "find":
                 for extra in _find_execs(invoked[1:]):
                     _run_simple(
-                        extra, _copy_dirs(dirs), depth + 1, out,
-                        persist_dir=False, bind=False,
+                        extra,
+                        _copy_dirs(dirs),
+                        depth + 1,
+                        out,
+                        persist_dir=False,
+                        bind=False,
                     )
             elif program == "ssh":
                 remote = _ssh_remote(invoked[1:])
                 if remote:
                     _run_simple(
-                        remote, _copy_dirs(dirs), depth + 1, out,
-                        persist_dir=False, bind=False,
+                        remote,
+                        _copy_dirs(dirs),
+                        depth + 1,
+                        out,
+                        persist_dir=False,
+                        bind=False,
                     )
     status = launch.detached or _command_succeeds(invoked, builtin, dirs)
     if replaces_shell:
@@ -9153,7 +9457,12 @@ def _reader_operands(command: list[str], cwd: str = "") -> Iterator[str]:
         return
     program = posixpath.basename(invoked[0]).lower()
     if program not in {
-        "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
     }:
         # The invoking shell opens redirections in its own directory.
         for option, value in command_arguments(invoked[1:], {"<", ">"}):
