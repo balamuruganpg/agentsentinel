@@ -3453,6 +3453,9 @@ def _protect_shell_literals(
         protected["-p"] = f"{marker}timing\0"
     if capture_substitutions:
         protected["-"] = f"{marker}quoted-\0"
+    if syntax_only:
+        # A quoted or escaped extglob introducer is literal, even before "(".
+        protected.update({char: f"{marker}quoted{char}\0" for char in "@+"})
     literal_quote = f"{marker}quote\0"
     braces = {char: f"{marker}brace{char}\0" for char in "{}"} if group_braces else {}
     literals = {value: key for key, value in protected.items()}
@@ -3484,6 +3487,10 @@ def _protect_shell_literals(
                 parts.append(literal_quote)
             if nxt in protected and (not quote or nxt in "$\n`"):
                 parts.append(protected[nxt] if nxt != "\n" else "")
+            elif syntax_only and quote and nxt in protected:
+                # A retained backslash in double quotes leaves the next
+                # character quoted.
+                parts.append(char + protected[nxt])
             else:
                 parts.append(char + nxt)
             if nxt != "\n":
@@ -4038,8 +4045,6 @@ def _conditional_expression_tokens(tokens: list[str]) -> list[str]:
         if all(char in _SHELL_PUNCTUATION for char in token):
             parts = re.findall(r"&&|\|\||[();&|<>\n]", token)
             for offset, part in enumerate(parts):
-                if part == "\n":
-                    continue
                 joined = (
                     parts[offset - 1] != "\n"
                     if offset
@@ -4060,6 +4065,9 @@ def _validate_conditional_expression(
     needs_term = True
     while index < len(expression):
         token = expression[index]
+        if token == "\n":
+            index += 1
+            continue
         if needs_term:
             if token == "!":
                 index += 1
@@ -4098,6 +4106,10 @@ def _validate_conditional_expression(
                 index = _conditional_word_end(
                     expression, index + 1, regex=operator == "=~"
                 )
+            elif index < len(expression) and expression[index] == "\n":
+                # An implicit single-word test needs a delimiter immediately.
+                # Explicit tests and closed groups allow a following newline.
+                raise _InvalidShellSyntax(expression[index])
             needs_term = False
         elif token == ")" and groups:
             groups -= 1
