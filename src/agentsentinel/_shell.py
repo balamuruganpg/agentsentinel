@@ -14,6 +14,7 @@ from contextlib import suppress
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
 from dataclasses import field as _field
+from io import StringIO
 from itertools import accumulate, pairwise
 from typing import Self
 from urllib.parse import urlsplit
@@ -482,6 +483,10 @@ class _ArrayAssignment(str):
     """A compound array assignment retained as a single shell word."""
 
 
+class _JoinedSyntaxToken(str):
+    """A syntax token immediately following another token without whitespace."""
+
+
 class _HeredocBody(str):
     """A here-document delimiter with its input for the execution pass."""
 
@@ -533,6 +538,10 @@ class _FoldedSubstitution(_ShellSubstitution):
 
 class _ConditionalParameter(_ShellExpansion):
     """A default or alternate parameter word that may contain substitutions."""
+
+
+class _SyntaxParameter(_ShellExpansion):
+    """A complete braced parameter word retained during syntax checking."""
 
 
 class _ArithmeticExpansion(_ShellExpansion):
@@ -3423,6 +3432,7 @@ def _protect_shell_literals(
     comment_starts: list[int] | None = None,
     syntax_offsets: list[int] | None = None,
     syntax_only: bool = False,
+    conditional_expression: bool = False,
 ) -> tuple[str, dict[str, str]]:
     """Keep quoted literals and attached descriptors intact through shlex.
 
@@ -3481,13 +3491,24 @@ def _protect_shell_literals(
             index += 2
             continue
         if capture_substitutions and quote != "'":
+            if syntax_only and text.startswith("${", index):
+                parameter_end = _parameter_end(text, index + 2, quote)
+                if parameter_end is None:
+                    raise _InvalidShellSyntax(text[index:])
+                placeholder = f"{marker}{len(literals)}\0"
+                literals[placeholder] = _SyntaxParameter(
+                    "${...}", text[index:parameter_end], quote
+                )
+                parts.append(placeholder)
+                index = parameter_end
+                word_start = False
+                continue
             if (
-                syntax_only
-                and text.startswith("${", index)
-                and (_parameter_end(text, index + 2, quote) is None)
+                not conditional_expression
+                and not quote
+                and word_start
+                and text.startswith("((", index)
             ):
-                raise _InvalidShellSyntax(text[index:])
-            if not quote and word_start and text.startswith("((", index):
                 arithmetic_end = _arithmetic_end(text, index)
                 if arithmetic_end is not None:
                     if syntax_offsets is not None:
@@ -3973,40 +3994,132 @@ _CONDITIONAL_UNARY_OPERATORS = frozenset(
 )
 
 
-def _conditional_end(tokens: list[str], opener: int) -> int:
-    """Find the closing conditional token and check operand positions."""
+def _conditional_word_end(
+    expression: list[str], index: int, *, regex: bool = False
+) -> int:
+    """Consume one operand, including punctuation within patterns and regexes."""
+    if index >= len(expression) or (
+        all(char in _SHELL_PUNCTUATION for char in expression[index])
+        and not (regex and expression[index] in {"(", "|", "||"})
+    ):
+        raise _InvalidShellSyntax("conditional operand")
+    while index < len(expression):
+        token = expression[index]
+        index += 1
+        if token == "(":
+            # The opener belongs to an extglob or regex operand. Parentheses
+            # within it may themselves contain whitespace and alternation.
+            balance = 1
+            while index < len(expression) and balance:
+                part = expression[index]
+                balance += (part == "(") - (part == ")")
+                index += 1
+            if balance:
+                raise _InvalidShellSyntax(token)
+        if index == len(expression):
+            break
+        following = expression[index]
+        if not isinstance(following, _JoinedSyntaxToken):
+            break
+        if following == "(":
+            if not regex and not token.endswith(("@", "*", "?", "+", "!")):
+                break
+        elif not (regex and following in {"|", "||"}) and all(
+            char in _SHELL_PUNCTUATION for char in following
+        ):
+            break
+    return index
+
+
+def _conditional_expression_tokens(tokens: list[str]) -> list[str]:
+    """Split punctuation runs into conditional operators and group delimiters."""
+    expression: list[str] = []
+    for token in tokens:
+        if all(char in _SHELL_PUNCTUATION for char in token):
+            parts = re.findall(r"&&|\|\||[();&|<>\n]", token)
+            for offset, part in enumerate(parts):
+                if part == "\n":
+                    continue
+                joined = (
+                    parts[offset - 1] != "\n"
+                    if offset
+                    else isinstance(token, _JoinedSyntaxToken)
+                )
+                expression.append(_JoinedSyntaxToken(part) if joined else part)
+        else:
+            expression.append(token)
+    return expression
+
+
+def _validate_conditional_expression(
+    expression: list[str], literals: dict[str, str]
+) -> None:
+    """Check conditional terms and their enclosing logical expressions."""
+    index = 0
+    groups = 0
+    needs_term = True
+    while index < len(expression):
+        token = expression[index]
+        if needs_term:
+            if token == "!":
+                index += 1
+                continue
+            if token == "(":
+                groups += 1
+                index += 1
+                continue
+            arithmetic = literals.get(token)
+            if isinstance(arithmetic, _ArithmeticExpression):
+                # The general lexer treats adjacent opening parentheses as an
+                # arithmetic command. In a conditional term they are groups.
+                source, nested = _protect_shell_literals(
+                    arithmetic,
+                    group_braces=True,
+                    capture_substitutions=True,
+                    syntax_only=True,
+                    conditional_expression=True,
+                )
+                words = _lex_shell(source, track_adjacency=True)
+                if words is None:
+                    raise _InvalidShellSyntax(token)
+                _validate_conditional_expression(
+                    _conditional_expression_tokens(words), nested
+                )
+                index += 1
+                needs_term = False
+                continue
+            index = _conditional_word_end(expression, index)
+            if token in _CONDITIONAL_UNARY_OPERATORS:
+                index = _conditional_word_end(expression, index)
+            elif (
+                index < len(expression)
+                and (operator := expression[index]) in _CONDITIONAL_BINARY_OPERATORS
+            ):
+                index = _conditional_word_end(
+                    expression, index + 1, regex=operator == "=~"
+                )
+            needs_term = False
+        elif token == ")" and groups:
+            groups -= 1
+            index += 1
+        elif token in {"&&", "||"}:
+            needs_term = True
+            index += 1
+        else:
+            raise _InvalidShellSyntax(token)
+    if needs_term or groups:
+        raise _InvalidShellSyntax("conditional expression")
+
+
+def _conditional_end(tokens: list[str], opener: int, literals: dict[str, str]) -> int:
+    """Find the closing delimiter and validate the conditional syntax."""
     try:
-        end = tokens.index("]]", opener + 2)
+        end = tokens.index("]]", opener + 1)
     except ValueError as error:
         raise _InvalidShellSyntax(tokens[opener]) from error
-    expression = [token for token in tokens[opener + 1 : end] if token != "\n"]
-    # The lexer splits punctuation even inside unquoted regex operands, where
-    # a trailing || can be part of the regex itself.
-    if expression and (
-        expression[-1] == "&&"
-        or expression[-1] == "||" and "=~" not in expression
-    ):
-        raise _InvalidShellSyntax(expression[-1])
-    index = 0
-    while index < len(expression):
-        while index < len(expression) and expression[index] in {"!", "("}:
-            index += 1
-        if index + 1 < len(expression):
-            left, operator = expression[index : index + 2]
-            if (
-                left not in _CONDITIONAL_UNARY_OPERATORS
-                and operator in _CONDITIONAL_BINARY_OPERATORS
-                and (
-                    index + 2 == len(expression)
-                    or expression[index + 2] in {"&&", "||", ")"}
-                )
-            ):
-                raise _InvalidShellSyntax(operator)
-        # Pattern and regex operands can contain punctuation tokens. Resume
-        # checking at the next logical operator, keeping those operands intact.
-        while index < len(expression) and expression[index] not in {"&&", "||"}:
-            index += 1
-        index += 1
+    _validate_conditional_expression(
+        _conditional_expression_tokens(tokens[opener + 1 : end]), literals
+    )
     return end + 1
 
 
@@ -4033,7 +4146,7 @@ def _parse_function_piece(
                 tokens, opener, depth + 1, braces, literals, closing, strict=True
             )
         elif token == "[[":
-            end_index = _conditional_end(tokens, opener)
+            end_index = _conditional_end(tokens, opener, literals)
             parsed = _Piece("cmd", tokens[opener:end_index]), end_index
         else:
             parsed = _parse_arithmetic_piece(tokens, opener, literals, closing)
@@ -4333,7 +4446,7 @@ def _parse_pipeline(
             index += 1
             continue
         if strict and token == "[[":
-            conditional_end = _conditional_end(tokens, index)
+            conditional_end = _conditional_end(tokens, index, literals)
             redirects, after = _take_trailing_redirects(
                 tokens, conditional_end, literals, closing
             )
@@ -4964,12 +5077,23 @@ def _unmatched_quote(value: str) -> int | None:
     return double
 
 
-def _lex_shell(value: str) -> list[str] | None:
-    lexer = shlex.shlex(value, posix=True, punctuation_chars=_SHELL_PUNCTUATION)
+def _lex_shell(value: str, *, track_adjacency: bool = False) -> list[str] | None:
+    stream = StringIO(value)
+    lexer = shlex.shlex(stream, posix=True, punctuation_chars=_SHELL_PUNCTUATION)
     lexer.whitespace_split = True
     lexer.whitespace = " \t\r"
     try:
-        return list(lexer)
+        if not track_adjacency:
+            return list(lexer)
+        tokens: list[str] = []
+        joined = False
+        for token in lexer:
+            tokens.append(_JoinedSyntaxToken(token) if joined else token)
+            # Shlex reads one character past a token before emitting it.
+            # A nonblank lookahead means the next token touches this one.
+            position = stream.tell()
+            joined = not token.endswith("\n") and (value[position - 1] not in " \t\r\n")
+        return tokens
     except ValueError:
         return None
 
@@ -7681,7 +7805,9 @@ def _shell_startup_status(
     return _shell_syntax_ok(_script_file(args, startup, cwd))
 
 
-def _separate_control_tokens(tokens: list[str]) -> list[str]:
+def _separate_control_tokens(
+    tokens: list[str], *, track_adjacency: bool = False
+) -> list[str]:
     """Split adjacent shell separators and consume operator continuations."""
     separated: list[str] = []
     for token in tokens:
@@ -7694,9 +7820,17 @@ def _separate_control_tokens(tokens: list[str]) -> list[str]:
             parts = re.findall(
                 r";;&|;;|;&|&&|\|\||\|&|&>>?|<<<|<<|<>|<&|>>|>\||>&|[();&|<>\n]", token
             )
-        for part in parts:
+        for offset, part in enumerate(parts):
             if part == "\n" and separated and separated[-1] in _PIPES | {"&&", "||"}:
                 continue
+            if track_adjacency:
+                joined = (
+                    parts[offset - 1] != "\n"
+                    if offset
+                    else isinstance(token, _JoinedSyntaxToken)
+                )
+                if joined:
+                    part = _JoinedSyntaxToken(part)
             separated.append(part)
     return separated
 
@@ -7710,10 +7844,10 @@ def _shell_syntax_ok(value: str, depth: int = 0) -> bool:
         protected, literals = _protect_shell_literals(
             source, group_braces=True, capture_substitutions=True, syntax_only=True
         )
-        words = _lex_shell(protected)
+        words = _lex_shell(protected, track_adjacency=True)
         if words is None:
             return False
-        tokens = _separate_control_tokens(words)
+        tokens = _separate_control_tokens(words, track_adjacency=True)
         braces = {
             brace: token
             for token, brace in literals.items()
@@ -7731,6 +7865,15 @@ def _expansion_syntax_ok(literals: dict[str, str], depth: int) -> bool:
     for expansion in literals.values():
         if isinstance(expansion, _ShellSubstitution):
             if not _shell_syntax_ok(expansion.body, depth + 1):
+                return False
+        elif isinstance(expansion, _SyntaxParameter):
+            _, nested = _protect_shell_literals(
+                expansion.source[2:-1],
+                capture_substitutions=True,
+                syntax_only=True,
+                parameter_quote=expansion.quote,
+            )
+            if not _expansion_syntax_ok(nested, depth + 1):
                 return False
         elif isinstance(expansion, _ArithmeticExpansion | _ArithmeticExpression):
             inner = (
