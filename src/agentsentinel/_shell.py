@@ -391,6 +391,14 @@ _ASSIGN_WORD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(=|\+=)(.*)$", re.DOTALL)
 _ASSIGN_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 _TIMING_WORD = re.compile(r"t(?:\\\n)*i(?:\\\n)*m(?:\\\n)*e(?:\\\n)*")
 _TIMING_OPTION = re.compile(r"-(?:\\\n)*p(?:\\\n)*")
+_CONDITIONAL_PATTERN_START = re.compile(
+    r"(?P<operator>=(?:\\\n)*[=~]?|!(?:\\\n)*=)"
+    r"(?=$|[ \t\r\n();&|<>]|\\\n)(?:[ \t\r]|\\\n)*"
+)
+_CONDITIONAL_COMMAND_PREFIX = re.compile(
+    r"(?:if|then|elif|else|while|until|do|time|-p|--|!|\{|function|coproc)"
+    r"(?=$|[ \t\r\n();&|<>])"
+)
 _ANSI_SIMPLE = {
     "a": "\a",
     "b": "\b",
@@ -3465,10 +3473,23 @@ def _protect_shell_literals(
     parts: list[str] = []
     quote = parameter_quote or ""
     word_start = True
+    # A parenthesized pattern consumes shell punctuation as part of its word.
+    in_conditional = conditional_expression
+    conditional_command_start = True
+    compound_name = False
+    pattern_start: int | None = None
+    regex_operand = False
+    pattern_depth = 0
     index = 0
     while index < len(text):
         char = text[index]
-        if char == "#" and not quote and word_start and parameter_quote is None:
+        if (
+            char == "#"
+            and not quote
+            and word_start
+            and parameter_quote is None
+            and not pattern_depth
+        ):
             if comment_starts is not None:
                 comment_starts.append(index)
             end = text.find("\n", index)
@@ -3494,9 +3515,54 @@ def _protect_shell_literals(
             else:
                 parts.append(char + nxt)
             if nxt != "\n":
+                if (
+                    syntax_only
+                    and group_braces
+                    and not in_conditional
+                    and word_start
+                    and not quote
+                ):
+                    conditional_command_start = False
                 word_start = False
             index += 2
             continue
+        if syntax_only and group_braces and not quote and not pattern_depth:
+            if (
+                pattern_start is not None
+                and index >= pattern_start
+                and (char in " \t\r\n)&" or (char == "|" and not regex_operand))
+            ):
+                pattern_start = None
+                regex_operand = False
+            if word_start:
+                word = text[index : index + 2]
+                if word in {"[[", "]]"} and (
+                    index + 2 == len(text) or text[index + 2] in _SHELL_WORD_BREAKS
+                ):
+                    in_conditional = word == "[[" and conditional_command_start
+                    conditional_command_start = False
+                    pattern_start = None
+                    regex_operand = False
+                elif in_conditional and (
+                    pattern := _CONDITIONAL_PATTERN_START.match(text, index)
+                ):
+                    pattern_start = pattern.end()
+                    regex_operand = pattern["operator"].endswith("~")
+            if not in_conditional:
+                # A literal [[ argument to a simple command does not put the
+                # following words in conditional pattern syntax.
+                if char in "();&|\n":
+                    conditional_command_start = True
+                    compound_name = False
+                elif word_start and char not in " \t\r":
+                    if compound_name:
+                        compound_name = False
+                    elif conditional_command_start and (
+                        prefix := _CONDITIONAL_COMMAND_PREFIX.match(text, index)
+                    ):
+                        compound_name = prefix.group() in {"function", "coproc"}
+                    else:
+                        conditional_command_start = False
         if capture_substitutions and quote != "'":
             if syntax_only and text.startswith("${", index):
                 parameter_end = _parameter_end(text, index + 2, quote)
@@ -3512,6 +3578,8 @@ def _protect_shell_literals(
                 continue
             if (
                 not conditional_expression
+                and not pattern_depth
+                and not regex_operand
                 and not quote
                 and word_start
                 and text.startswith("((", index)
@@ -3574,6 +3642,24 @@ def _protect_shell_literals(
                 or (not quote and text.startswith(("<(", ">("), index))
             ):
                 syntax_offsets.append(index + 1)
+        if syntax_only and group_braces and in_conditional and not quote:
+            if char == "(" and (
+                pattern_depth
+                or (
+                    pattern_start is not None
+                    and index >= pattern_start
+                    and (
+                        regex_operand
+                        or (parts and parts[-1] in {"@", "*", "?", "+", "!"})
+                    )
+                )
+            ):
+                pattern_depth += 1
+            elif char == ")" and pattern_depth:
+                pattern_depth -= 1
+            elif char == "]" and pattern_depth:
+                # Brackets in a pattern operand cannot close the conditional.
+                char = protected[char]
         if quote:
             if char == quote:
                 quote = ""
@@ -4097,7 +4183,8 @@ def _validate_conditional_expression(
                 needs_term = False
                 continue
             index = _conditional_word_end(expression, index)
-            if token in _CONDITIONAL_UNARY_OPERATORS:
+            # The lexer also protects the unquoted -p option for time.
+            if token in _CONDITIONAL_UNARY_OPERATORS or literals.get(token) == "-p":
                 index = _conditional_word_end(expression, index)
             elif (
                 index < len(expression)
