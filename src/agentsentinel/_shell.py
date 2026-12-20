@@ -391,12 +391,17 @@ _ASSIGN_WORD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(=|\+=)(.*)$", re.DOTALL)
 _ASSIGN_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 _TIMING_WORD = re.compile(r"t(?:\\\n)*i(?:\\\n)*m(?:\\\n)*e(?:\\\n)*")
 _TIMING_OPTION = re.compile(r"-(?:\\\n)*p(?:\\\n)*")
+_CONDITIONAL_DELIMITER = re.compile(
+    r"(?:\[(?:\\\n)*\[|\](?:\\\n)*\])(?:\\\n)*(?=$|[ \t\r\n();&|<>])"
+)
 _CONDITIONAL_PATTERN_START = re.compile(
     r"(?P<operator>=(?:\\\n)*[=~]?|!(?:\\\n)*=)"
     r"(?=$|[ \t\r\n();&|<>]|\\\n)(?:[ \t\r]|\\\n)*"
 )
 _CONDITIONAL_COMMAND_PREFIX = re.compile(
-    r"(?:if|then|elif|else|while|until|do|time|-p|--|!|\{|function|coproc)"
+    r"(?:if|then|elif|else|while|until|do|"
+    rf"{_TIMING_WORD.pattern}|{_TIMING_OPTION.pattern}"
+    r"|--|!|\{|function|coproc)"
     r"(?=$|[ \t\r\n();&|<>])"
 )
 _ANSI_SIMPLE = {
@@ -3529,11 +3534,8 @@ def _protect_shell_literals(
                 pattern_start = None
                 regex_operand = False
             if word_start:
-                word = text[index : index + 2]
-                if word in {"[[", "]]"} and (
-                    index + 2 == len(text) or text[index + 2] in _SHELL_WORD_BREAKS
-                ):
-                    in_conditional = word == "[[" and conditional_command_start
+                if _CONDITIONAL_DELIMITER.match(text, index):
+                    in_conditional = char == "[" and conditional_command_start
                     conditional_command_start = False
                     pattern_start = None
                     regex_operand = False
