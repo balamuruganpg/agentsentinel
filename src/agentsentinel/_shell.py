@@ -3509,20 +3509,23 @@ def _protect_shell_literals(
             continue
         if char == "\\" and quote != "'" and index + 1 < len(text):
             nxt = text[index + 1]
-            if syntax_only and not quote and nxt != "\n":
+            if nxt == "\n":
+                # A continuation leaves the preceding word fragment adjacent.
+                index += 2
+                continue
+            if syntax_only and not quote:
                 parts.append(literal_quote)
-            if nxt in protected and (not quote or nxt in "$\n`"):
-                parts.append(protected[nxt] if nxt != "\n" else "")
+            if nxt in protected and (not quote or nxt in "$`"):
+                parts.append(protected[nxt])
             elif syntax_only and quote and nxt in protected:
                 # A retained backslash in double quotes leaves the next
                 # character quoted.
                 parts.append(char + protected[nxt])
             else:
                 parts.append(char + nxt)
-            if nxt != "\n":
-                if group_braces and not in_conditional and word_start and not quote:
-                    conditional_command_start = False
-                word_start = False
+            if group_braces and not in_conditional and word_start and not quote:
+                conditional_command_start = False
+            word_start = False
             index += 2
             continue
         if group_braces and not quote and not pattern_depth:
