@@ -3473,7 +3473,7 @@ def _protect_shell_literals(
     parts: list[str] = []
     quote = parameter_quote or ""
     word_start = True
-    # A parenthesized pattern consumes shell punctuation as part of its word.
+    # Patterns can consume shell punctuation as part of their words.
     in_conditional = conditional_expression
     conditional_command_start = True
     compound_name = False
@@ -3570,8 +3570,11 @@ def _protect_shell_literals(
                 index = parameter_end
                 word_start = False
                 continue
+            # In execution-mode conditionals, adjacent opening parentheses
+            # are nested tests and must retain their operand substitutions.
             if (
                 not conditional_expression
+                and (syntax_only or not in_conditional)
                 and not pattern_depth
                 and not regex_operand
                 and not quote
@@ -3650,7 +3653,13 @@ def _protect_shell_literals(
                 )
             ):
                 pattern_depth += 1
-            pattern_character = bool(pattern_depth)
+            pattern_character = bool(pattern_depth) or (
+                not syntax_only
+                and regex_operand
+                and pattern_start is not None
+                and index >= pattern_start
+                and char == "|"
+            )
             if char == ")" and pattern_character:
                 pattern_depth -= 1
             if char == "]" and pattern_character:
@@ -4548,16 +4557,31 @@ def _parse_pipeline(
         if token == "coproc":
             index += 1
             continue
-        if strict and token == "[[":
-            conditional_end = _conditional_end(tokens, index, literals)
-            redirects, after = _take_trailing_redirects(
-                tokens, conditional_end, literals, closing
-            )
-            pieces.append(
-                _Piece("cmd", tokens[index:conditional_end], redirects=redirects)
-            )
-            index = after
-            continue
+        if token == "[[":
+            try:
+                conditional_end = _conditional_end(tokens, index, literals)
+            except _InvalidShellSyntax:
+                if strict:
+                    raise
+            else:
+                redirects, after = _take_trailing_redirects(
+                    tokens, conditional_end, literals, closing
+                )
+                conditional_words = tokens[index:conditional_end]
+                if strict:
+                    pieces.append(
+                        _Piece("cmd", conditional_words, redirects=redirects)
+                    )
+                else:
+                    # Conditional comparisons are operands. Actual redirects
+                    # after the closing delimiter retain their shell meaning.
+                    conditional_words = [
+                        _LiteralRedirect(word) if word in {"<", ">"} else word
+                        for word in conditional_words
+                    ]
+                    pieces.append(_Piece("cmd", [*conditional_words, *redirects]))
+                index = after
+                continue
         parsed_arithmetic = _parse_arithmetic_piece(tokens, index, literals, closing)
         if parsed_arithmetic is not None:
             piece, index = parsed_arithmetic
