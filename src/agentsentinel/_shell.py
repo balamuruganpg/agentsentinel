@@ -3515,18 +3515,12 @@ def _protect_shell_literals(
             else:
                 parts.append(char + nxt)
             if nxt != "\n":
-                if (
-                    syntax_only
-                    and group_braces
-                    and not in_conditional
-                    and word_start
-                    and not quote
-                ):
+                if group_braces and not in_conditional and word_start and not quote:
                     conditional_command_start = False
                 word_start = False
             index += 2
             continue
-        if syntax_only and group_braces and not quote and not pattern_depth:
+        if group_braces and not quote and not pattern_depth:
             if (
                 pattern_start is not None
                 and index >= pattern_start
@@ -3642,7 +3636,8 @@ def _protect_shell_literals(
                 or (not quote and text.startswith(("<(", ">("), index))
             ):
                 syntax_offsets.append(index + 1)
-        if syntax_only and group_braces and in_conditional and not quote:
+        pattern_character = False
+        if group_braces and in_conditional and not quote:
             if char == "(" and (
                 pattern_depth
                 or (
@@ -3655,11 +3650,19 @@ def _protect_shell_literals(
                 )
             ):
                 pattern_depth += 1
-            elif char == ")" and pattern_depth:
+            pattern_character = bool(pattern_depth)
+            if char == ")" and pattern_character:
                 pattern_depth -= 1
-            elif char == "]" and pattern_depth:
+            if char == "]" and pattern_character:
                 # Brackets in a pattern operand cannot close the conditional.
                 char = protected[char]
+            elif pattern_character and not syntax_only:
+                # The execution lexer must keep pattern punctuation and
+                # whitespace inside the operand rather than split commands.
+                if char in _SHELL_PUNCTUATION:
+                    char = protected[char]
+                elif char in " \t\r":
+                    char = "\\" + char
         if quote:
             if char == quote:
                 quote = ""
@@ -3721,7 +3724,8 @@ def _protect_shell_literals(
         ):
             syntax_offsets.append(index)
         parts.append(char)
-        word_start = not quote and char in _SHELL_WORD_BREAKS
+        # Even the parenthesis that closes a pattern belongs to the word.
+        word_start = not quote and not pattern_character and char in _SHELL_WORD_BREAKS
         index += 1
     return "".join(parts), literals
 
