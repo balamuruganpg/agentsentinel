@@ -3251,6 +3251,117 @@ def _join_unquoted_continuations(value: str, *, _depth: int = 0) -> str:
     return "".join(parts)
 
 
+def _shell_keyword_at(text: str, index: int, word: str) -> bool:
+    """True when ``word`` occupies a whole shell word starting at ``index``."""
+    end = index + len(word)
+    return text.startswith(word, index) and (
+        end == len(text) or text[end] in _SHELL_WORD_BREAKS
+    )
+
+
+def _standalone_shell_brace(text: str, index: int) -> bool:
+    """True when ``{`` or ``}`` is its own word, not part of a brace list."""
+    return index + 1 == len(text) or text[index + 1] in _SHELL_WORD_BREAKS
+
+
+@dataclass
+class _CaseBraceFrame:
+    """One open ``case`` while brace lists in its subject or patterns are kept."""
+
+    state: str
+    nest: int
+
+
+class _CaseBraceScan:
+    """Case subjects and patterns whose brace lists must stay one word.
+
+    Expanding those lists retokenizes the compound: the subject becomes extra
+    words, so the command is no longer a case, and a pattern list becomes
+    several patterns that glob-match the expanded pieces. Words in an arm body
+    still expand. ``nest`` counts groups and conditionals inside the open case
+    so a ``;;`` or ``esac`` inside them does not close the outer arm.
+    """
+
+    def __init__(self) -> None:
+        self.frames: list[_CaseBraceFrame] = []
+        self.nest = 0
+
+    @property
+    def preserve(self) -> bool:
+        return bool(self.frames) and self.frames[-1].state in {"subject", "pattern"}
+
+    def feed(
+        self,
+        text: str,
+        index: int,
+        *,
+        word_start: bool,
+        command_start: bool,
+        in_conditional: bool,
+    ) -> None:
+        char = text[index]
+        if self.frames:
+            frame = self.frames[-1]
+            if frame.state == "case_word":
+                # The remaining letters of the keyword are not the subject.
+                if char in _SHELL_WORD_BREAKS:
+                    frame.state = "need_subject"
+                return
+            if frame.state == "need_subject":
+                if char not in " \t\r\n":
+                    frame.state = "subject"
+            elif frame.state == "subject":
+                if char in _SHELL_WORD_BREAKS:
+                    frame.state = "need_in"
+            elif frame.state == "need_in":
+                if word_start and _shell_keyword_at(text, index, "in"):
+                    frame.state = "pattern"
+                    return
+            elif frame.state == "pattern":
+                if char == ")":
+                    frame.state = "body"
+                    return
+                if word_start and _shell_keyword_at(text, index, "esac"):
+                    self.frames.pop()
+                    return
+            elif frame.state == "body":
+                if self.nest == frame.nest and text.startswith(
+                    (";;&", ";;", ";&"), index
+                ):
+                    frame.state = "pattern"
+                    return
+                if (
+                    self.nest == frame.nest
+                    and word_start
+                    and command_start
+                    and _shell_keyword_at(text, index, "esac")
+                ):
+                    self.frames.pop()
+                    return
+                if not in_conditional:
+                    if char == "(":
+                        self.nest += 1
+                    elif char == ")" and self.nest:
+                        self.nest -= 1
+                    elif (
+                        char in "{}"
+                        and word_start
+                        and _standalone_shell_brace(text, index)
+                    ):
+                        if char == "{":
+                            self.nest += 1
+                        elif self.nest:
+                            self.nest -= 1
+        if (
+            not in_conditional
+            and word_start
+            and command_start
+            and (not self.frames or self.frames[-1].state == "body")
+            and _shell_keyword_at(text, index, "case")
+        ):
+            self.frames.append(_CaseBraceFrame("case_word", self.nest))
+
+
 def _expand_braces_and_classes(value: str, *, _depth: int = 0) -> str:
     """Enumerate bounded, unquoted brace lists and simple glob classes.
 
@@ -3260,11 +3371,13 @@ def _expand_braces_and_classes(value: str, *, _depth: int = 0) -> str:
     ``$(...)`` or backtick inside double quotes is skipped whole: nested
     quotes belong to the substitution, and its body expands when it runs.
     A ``#`` starts a comment only at the beginning of a word, so
-    ``color#{2,3}`` still expands.
+    ``color#{2,3}`` still expands. Brace lists that are conditional words,
+    case subjects, or case patterns stay one word; expanding them would split
+    the compound.
     """
     value = _join_unquoted_continuations(value)
     regex_quantifier_offsets: set[int] = set()
-    if _REGEX_INTERVAL.search(value):
+    if _BRACE_LIST.search(value):
         _protect_shell_literals(
             value,
             group_braces=True,
@@ -3702,6 +3815,7 @@ def _protect_shell_literals(
     pattern_start: int | None = None
     regex_operand = False
     pattern_depth = 0
+    case_scan = _CaseBraceScan() if regex_quantifier_offsets is not None else None
     index = 0
     while index < len(text):
         char = text[index]
@@ -3746,6 +3860,15 @@ def _protect_shell_literals(
             index += 2
             continue
         if group_braces and not quote and not pattern_depth:
+            opened_conditional = in_conditional
+            if case_scan is not None:
+                case_scan.feed(
+                    text,
+                    index,
+                    word_start=word_start,
+                    command_start=conditional_command_start,
+                    in_conditional=in_conditional,
+                )
             if (
                 pattern_start is not None
                 and index >= pattern_start
@@ -3764,6 +3887,11 @@ def _protect_shell_literals(
                 ):
                     pattern_start = pattern.end()
                     regex_operand = pattern["operator"].endswith("~")
+            if case_scan is not None and opened_conditional != in_conditional:
+                if in_conditional:
+                    case_scan.nest += 1
+                elif case_scan.nest:
+                    case_scan.nest -= 1
             if not in_conditional:
                 # A literal [[ argument to a simple command does not put the
                 # following words in conditional pattern syntax.
@@ -3876,6 +4004,17 @@ def _protect_shell_literals(
             ):
                 syntax_offsets.append(index + 1)
         pattern_character = False
+        if (
+            case_scan is not None
+            and not quote
+            and char == "{"
+            and (in_conditional or case_scan.preserve)
+            and _BRACE_LIST.match(text, index)
+        ):
+            # A brace list here is one conditional word, case subject, or case
+            # pattern. Expanding it would split the compound around it.
+            assert regex_quantifier_offsets is not None
+            regex_quantifier_offsets.add(index)
         if group_braces and in_conditional and not quote:
             if (
                 regex_quantifier_offsets is not None
@@ -8876,6 +9015,10 @@ def _run_compound(
         matched = False
         status = True
         for patterns, body, term in piece.patterns:
+            # A pattern is expanded when it is tested, including one that misses.
+            # ``;&`` falls through without testing the next pattern.
+            if not matched:
+                _run_substitutions(patterns, literals, dirs, depth, out)
             shown = [_shown_word(pattern, literals, dirs) for pattern in patterns]
             if matched or any(_case_match(subject, pattern) for pattern in shown):
                 status = _run_list(
