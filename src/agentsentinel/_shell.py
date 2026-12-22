@@ -3109,10 +3109,19 @@ def _quote_expansion(value: str, double_quoted: bool) -> str:
 
 _BRACE_LIST = re.compile(r"\{[^\s{}'\"\\;|&()<>$]*,[^\s{}'\"\\;|&()<>$]*\}")
 _GLOB_CLASS = re.compile(r"\[([A-Za-z0-9]+)\]")
+_REGEX_INTERVAL = re.compile(r"\{(?:[0-9]+,[0-9]*|,[0-9]+)\}")
 
 
 def _expand_braces_and_classes(value: str) -> str:
     """Enumerate bounded, unquoted brace lists and simple glob classes."""
+    regex_quantifier_offsets: set[int] = set()
+    if _REGEX_INTERVAL.search(value):
+        _protect_shell_literals(
+            value,
+            group_braces=True,
+            capture_substitutions=True,
+            regex_quantifier_offsets=regex_quantifier_offsets,
+        )
     parts: list[str] = []
     variants = [""]
     index = 0
@@ -3139,7 +3148,12 @@ def _expand_braces_and_classes(value: str) -> str:
             index += 1
         else:
             match = None
-            if not quote and char == "{" and (not index or value[index - 1] != "$"):
+            if (
+                not quote
+                and char == "{"
+                and index not in regex_quantifier_offsets
+                and (not index or value[index - 1] != "$")
+            ):
                 match = _BRACE_LIST.match(value, index)
             elif not quote and char == "[":
                 match = _GLOB_CLASS.match(value, index)
@@ -3436,6 +3450,27 @@ def _guard_parameter_names(text: str) -> str:
     return "".join(parts)
 
 
+def _record_nested_regex_quantifiers(
+    text: str, start: int, end: int, found: set[int]
+) -> None:
+    """Mark regex quantifiers in ``text[start:end]`` with absolute offsets.
+
+    Command substitutions are copied into the surrounding text before they
+    run, so an interval inside ``$([[ label =~ (a){2,3} ]])`` has to be
+    recorded here. The outer brace pass would otherwise turn it into two words.
+    """
+    if start >= end or not _REGEX_INTERVAL.search(text, start, end):
+        return
+    local: set[int] = set()
+    _protect_shell_literals(
+        text[start:end],
+        group_braces=True,
+        capture_substitutions=True,
+        regex_quantifier_offsets=local,
+    )
+    found.update(start + offset for offset in local)
+
+
 def _protect_shell_literals(
     text: str,
     *,
@@ -3446,12 +3481,14 @@ def _protect_shell_literals(
     syntax_offsets: list[int] | None = None,
     syntax_only: bool = False,
     conditional_expression: bool = False,
+    regex_quantifier_offsets: set[int] | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Keep quoted literals and attached descriptors intact through shlex.
 
     Optionally record shell list operators and group opens in the original text.
     """
-    if parameter_quote is None:
+    # Quantifier offsets must refer to the original, unmodified source.
+    if parameter_quote is None and regex_quantifier_offsets is None:
         text = _guard_parameter_names(text)
     marker = "\0literal"
     while marker in text:
@@ -3625,6 +3662,20 @@ def _protect_shell_literals(
             elif char == "`" and (backticks := _BACKTICK_BODY.match(text, index)):
                 substitution_end = backticks.end()
             if substitution_end is not None:
+                # Arithmetic text is copied through unchanged; its own pass
+                # sees any nested conditional. Other expansions are expanded
+                # in place, so quantifiers inside them need absolute offsets.
+                if (
+                    regex_quantifier_offsets is not None
+                    and expansion_type is not _ArithmeticExpansion
+                ):
+                    opener = 1 if text.startswith("`", index) else 2
+                    _record_nested_regex_quantifiers(
+                        text,
+                        index + opener,
+                        substitution_end - 1,
+                        regex_quantifier_offsets,
+                    )
                 placeholder = f"{marker}{len(literals)}\0"
                 literals[placeholder] = expansion_type(
                     expansion, text[index:substitution_end], quote
@@ -3646,6 +3697,16 @@ def _protect_shell_literals(
                 syntax_offsets.append(index + 1)
         pattern_character = False
         if group_braces and in_conditional and not quote:
+            if (
+                regex_quantifier_offsets is not None
+                and regex_operand
+                and pattern_start is not None
+                and index >= pattern_start
+                and char == "{"
+                and _REGEX_INTERVAL.match(text, index)
+            ):
+                # Regex repetition bounds are not shell brace expansions.
+                regex_quantifier_offsets.add(index)
             if char == "(" and (
                 pattern_depth
                 or (
@@ -4574,9 +4635,7 @@ def _parse_pipeline(
                 )
                 conditional_words = tokens[index:conditional_end]
                 if strict:
-                    pieces.append(
-                        _Piece("cmd", conditional_words, redirects=redirects)
-                    )
+                    pieces.append(_Piece("cmd", conditional_words, redirects=redirects))
                 else:
                     # Conditional comparisons are operands. Actual redirects
                     # after the closing delimiter retain their shell meaning.
