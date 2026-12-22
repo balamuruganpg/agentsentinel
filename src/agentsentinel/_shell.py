@@ -3110,10 +3110,36 @@ def _quote_expansion(value: str, double_quoted: bool) -> str:
 _BRACE_LIST = re.compile(r"\{[^\s{}'\"\\;|&()<>$]*,[^\s{}'\"\\;|&()<>$]*\}")
 _GLOB_CLASS = re.compile(r"\[([A-Za-z0-9]+)\]")
 _REGEX_INTERVAL = re.compile(r"\{(?:[0-9]+,[0-9]*|,[0-9]+)\}")
+# Nested ``$(...)`` / backticks re-enter brace expansion. Past this depth the
+# span stays intact; executing the body expands it from depth zero.
+_BRACE_SPAN_DEPTH = 32
 
 
-def _expand_braces_and_classes(value: str) -> str:
-    """Enumerate bounded, unquoted brace lists and simple glob classes."""
+def _command_span_end(value: str, index: int) -> int | None:
+    """Index just past an unquoted ``$(...)`` or backtick command."""
+    if value.startswith("$(", index) and not value.startswith("$((", index):
+        return _balanced_paren(value, index + 1)
+    if value.startswith("`", index) and (match := _BACKTICK_BODY.match(value, index)):
+        return match.end()
+    return None
+
+
+def _expanded_command_span(value: str, index: int, end: int, depth: int) -> str:
+    """Expand braces inside a substitution without letting them leave it."""
+    opener = 1 if value.startswith("`", index) else 2
+    body = _expand_braces_and_classes(
+        value[index + opener : end - 1], _depth=depth + 1
+    )
+    return value[index : index + opener] + body + value[end - 1]
+
+
+def _expand_braces_and_classes(value: str, *, _depth: int = 0) -> str:
+    """Enumerate bounded, unquoted brace lists and simple glob classes.
+
+    An unquoted ``$(...)`` or backtick span is one fragment of the surrounding
+    word. Its body is expanded on its own, and a list beside the span copies
+    the whole span onto every alternative.
+    """
     regex_quantifier_offsets: set[int] = set()
     if _REGEX_INTERVAL.search(value):
         _protect_shell_literals(
@@ -3134,6 +3160,21 @@ def _expand_braces_and_classes(value: str) -> str:
         ) or (char == "(" and not quote and value.startswith("((", index))
         if arithmetic and (end := _arithmetic_end(value, index + (char == "$"))):
             index = end
+            continue
+        if (
+            not quote
+            and (span_end := _command_span_end(value, index)) is not None
+            and span_end > index
+        ):
+            prefix = value[start:index]
+            span = (
+                _expanded_command_span(value, index, span_end, _depth)
+                if _depth < _BRACE_SPAN_DEPTH
+                else value[index:span_end]
+            )
+            variants = [word + prefix + span for word in variants]
+            start = span_end
+            index = span_end
             continue
         if not quote and (char.isspace() or char in ";|&()<>"):
             suffix = value[start:index]
