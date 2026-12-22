@@ -3141,6 +3141,23 @@ def _command_span_end(value: str, index: int) -> int | None:
     return None
 
 
+def _double_quoted_substitution_end(value: str, index: int) -> int | None:
+    """End of a ``$(...)`` or backtick that sits inside double quotes.
+
+    The span is a new quoting context. A nested quote must not flip the
+    surrounding double quotes, and a single-quoted continuation in the body
+    stays literal. Process substitutions are ordinary text inside double
+    quotes. ``$((`` is arithmetic, not a command substitution.
+    """
+    command = value.startswith("$(", index) and not value.startswith("$((", index)
+    if not command and not value.startswith("`", index):
+        return None
+    end = _command_span_end(value, index)
+    if end is None or end <= index:
+        return None
+    return end
+
+
 def _expanded_command_span(value: str, index: int, end: int, depth: int) -> str:
     """Expand braces inside a substitution without letting them leave it.
 
@@ -3157,12 +3174,15 @@ def _expanded_command_span(value: str, index: int, end: int, depth: int) -> str:
     return value[index : index + 2] + body + value[end - 1]
 
 
-def _join_unquoted_continuations(value: str) -> str:
+def _join_unquoted_continuations(value: str, *, _depth: int = 0) -> str:
     """Drop a backslash-newline that brace expansion has to see through.
 
-    Single quotes keep both characters. A word-start ``#`` comment keeps them
-    too, because the comment consumed the backslash and the newline still
-    ends the line. Other continuations are removed before a brace list is
+    Single quotes keep both characters. A ``$(...)`` or backtick inside
+    double quotes is its own quoting context, so a nested quote does not
+    change the surrounding doubles and a single-quoted continuation in that
+    body is kept. A word-start ``#`` comment keeps a continuation too,
+    because the comment consumed the backslash and the newline still ends
+    the line. Other continuations are removed before a brace list is
     matched, which is earlier than the execution lexer joins them.
     """
     if "\\\n" not in value and "\\\r\n" not in value:
@@ -3202,6 +3222,22 @@ def _join_unquoted_continuations(value: str) -> str:
             index = end + 1
             word_start = True
             continue
+        if (
+            double
+            and _depth < _BRACE_SPAN_DEPTH
+            and (span_end := _double_quoted_substitution_end(value, index)) is not None
+        ):
+            opener = 1 if value.startswith("`", index) else 2
+            parts.append(value[index : index + opener])
+            parts.append(
+                _join_unquoted_continuations(
+                    value[index + opener : span_end - 1], _depth=_depth + 1
+                )
+            )
+            parts.append(value[span_end - 1])
+            index = span_end
+            word_start = False
+            continue
         if char == "'" and not double:
             single = True
             word_start = False
@@ -3220,9 +3256,11 @@ def _expand_braces_and_classes(value: str, *, _depth: int = 0) -> str:
 
     An unquoted ``$(...)``, backtick, or process substitution is one fragment
     of the surrounding word. Its body is expanded on its own, and a list
-    beside the span copies the whole span onto every alternative. A ``#``
-    starts a comment only at the beginning of a word, so ``color#{2,3}``
-    still expands.
+    beside the span copies the whole span onto every alternative. The same
+    ``$(...)`` or backtick inside double quotes is skipped whole: nested
+    quotes belong to the substitution, and its body expands when it runs.
+    A ``#`` starts a comment only at the beginning of a word, so
+    ``color#{2,3}`` still expands.
     """
     value = _join_unquoted_continuations(value)
     regex_quantifier_offsets: set[int] = set()
@@ -3261,6 +3299,15 @@ def _expand_braces_and_classes(value: str, *, _depth: int = 0) -> str:
             )
             variants = [word + prefix + span for word in variants]
             start = span_end
+            index = span_end
+            word_start = False
+            continue
+        if (
+            quote == '"'
+            and (span_end := _double_quoted_substitution_end(value, index)) is not None
+        ):
+            # Leave the source in place. Rewriting it here would let a nested
+            # quote escape the surrounding doubles and expand a quoted list.
             index = span_end
             word_start = False
             continue
