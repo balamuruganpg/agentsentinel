@@ -2950,6 +2950,16 @@ def _unescape_backtick(body: str) -> str:
     return re.sub(r"\\([\\`$])", r"\1", body)
 
 
+def _escape_backtick(body: str) -> str:
+    """Put back the backslashes ``_unescape_backtick`` removes.
+
+    Brace expansion has to see the unescaped body, including a nested
+    backtick. The outer span is still delimited by an unescaped backtick, so
+    the expanded body is escaped again and execution undoes that once.
+    """
+    return re.sub(r"([\\`$])", r"\\\1", body)
+
+
 def _splice_printf(
     parts: list[str],
     pending: str,
@@ -3116,8 +3126,15 @@ _BRACE_SPAN_DEPTH = 32
 
 
 def _command_span_end(value: str, index: int) -> int | None:
-    """Index just past an unquoted ``$(...)`` or backtick command."""
-    if value.startswith("$(", index) and not value.startswith("$((", index):
+    """Index just past an unquoted substitution span.
+
+    ``$(...)``, backticks, and process substitutions are one word fragment.
+    ``<(`` and ``>(`` have to be recognized here because the brace pass
+    otherwise splits on ``<``, ``>``, and ``(``.
+    """
+    if value.startswith(("$(", "<(", ">("), index) and not value.startswith(
+        "$((", index
+    ):
         return _balanced_paren(value, index + 1)
     if value.startswith("`", index) and (match := _BACKTICK_BODY.match(value, index)):
         return match.end()
@@ -3125,21 +3142,89 @@ def _command_span_end(value: str, index: int) -> int | None:
 
 
 def _expanded_command_span(value: str, index: int, end: int, depth: int) -> str:
-    """Expand braces inside a substitution without letting them leave it."""
-    opener = 1 if value.startswith("`", index) else 2
-    body = _expand_braces_and_classes(
-        value[index + opener : end - 1], _depth=depth + 1
-    )
-    return value[index : index + opener] + body + value[end - 1]
+    """Expand braces inside a substitution without letting them leave it.
+
+    Bash removes a backslash before ``$``, ``\\``, or a backtick before it
+    parses a backtick body. Nested backticks and ``$name`` are real syntax
+    only after that removal. The expanded body is escaped again so the outer
+    span still ends at the same backtick; execution undoes the escape once.
+    """
+    if value.startswith("`", index):
+        body = _unescape_backtick(value[index + 1 : end - 1])
+        expanded = _expand_braces_and_classes(body, _depth=depth + 1)
+        return "`" + _escape_backtick(expanded) + "`"
+    body = _expand_braces_and_classes(value[index + 2 : end - 1], _depth=depth + 1)
+    return value[index : index + 2] + body + value[end - 1]
+
+
+def _join_unquoted_continuations(value: str) -> str:
+    """Drop a backslash-newline that brace expansion has to see through.
+
+    Single quotes keep both characters. A word-start ``#`` comment keeps them
+    too, because the comment consumed the backslash and the newline still
+    ends the line. Other continuations are removed before a brace list is
+    matched, which is earlier than the execution lexer joins them.
+    """
+    if "\\\n" not in value and "\\\r\n" not in value:
+        return value
+    parts: list[str] = []
+    index = 0
+    length = len(value)
+    single = False
+    double = False
+    word_start = True
+    while index < length:
+        char = value[index]
+        if single:
+            parts.append(char)
+            if char == "'":
+                single = False
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            if value.startswith("\\\r\n", index):
+                index += 3
+                continue
+            nxt = value[index + 1]
+            if nxt == "\n":
+                index += 2
+                continue
+            parts.append(char + nxt)
+            word_start = False
+            index += 2
+            continue
+        if char == "#" and not double and word_start:
+            end = value.find("\n", index)
+            if end == -1:
+                parts.append(value[index:])
+                break
+            parts.append(value[index : end + 1])
+            index = end + 1
+            word_start = True
+            continue
+        if char == "'" and not double:
+            single = True
+            word_start = False
+        elif char == '"':
+            double = not double
+            word_start = False
+        else:
+            word_start = char.isspace() or char in ";|&()<>"
+        parts.append(char)
+        index += 1
+    return "".join(parts)
 
 
 def _expand_braces_and_classes(value: str, *, _depth: int = 0) -> str:
     """Enumerate bounded, unquoted brace lists and simple glob classes.
 
-    An unquoted ``$(...)`` or backtick span is one fragment of the surrounding
-    word. Its body is expanded on its own, and a list beside the span copies
-    the whole span onto every alternative.
+    An unquoted ``$(...)``, backtick, or process substitution is one fragment
+    of the surrounding word. Its body is expanded on its own, and a list
+    beside the span copies the whole span onto every alternative. A ``#``
+    starts a comment only at the beginning of a word, so ``color#{2,3}``
+    still expands.
     """
+    value = _join_unquoted_continuations(value)
     regex_quantifier_offsets: set[int] = set()
     if _REGEX_INTERVAL.search(value):
         _protect_shell_literals(
@@ -3153,12 +3238,14 @@ def _expand_braces_and_classes(value: str, *, _depth: int = 0) -> str:
     index = 0
     start = 0
     quote = ""
+    word_start = True
     while index < len(value):
         char = value[index]
         arithmetic = (
             char == "$" and quote != "'" and value.startswith("$((", index)
         ) or (char == "(" and not quote and value.startswith("((", index))
         if arithmetic and (end := _arithmetic_end(value, index + (char == "$"))):
+            word_start = False
             index = end
             continue
         if (
@@ -3175,17 +3262,20 @@ def _expand_braces_and_classes(value: str, *, _depth: int = 0) -> str:
             variants = [word + prefix + span for word in variants]
             start = span_end
             index = span_end
+            word_start = False
             continue
         if not quote and (char.isspace() or char in ";|&()<>"):
             suffix = value[start:index]
             parts.extend((" ".join(word + suffix for word in variants), char))
             variants = [""]
             start = index + 1
-        elif char == "#" and not quote:
+            word_start = True
+        elif char == "#" and not quote and word_start:
             end = value.find("\n", index)
             index = len(value) if end == -1 else end
             continue
         elif char == "\\" and quote != "'" and index + 1 < len(value):
+            word_start = False
             index += 1
         else:
             match = None
@@ -3210,11 +3300,13 @@ def _expand_braces_and_classes(value: str, *, _depth: int = 0) -> str:
                     ]
                     start = match.end()
                 index = match.end()
+                word_start = False
                 continue
             if char == quote:
                 quote = ""
             elif not quote and char in "\"'":
                 quote = char
+            word_start = False
         index += 1
     parts.append(" ".join(word + value[start:] for word in variants))
     return "".join(parts)
@@ -3821,7 +3913,14 @@ def _protect_shell_literals(
             continue
         elif word_start and "0" <= char <= "9":
             redirect = _FD_REDIRECT.match(text, index)
-            if redirect:
+            if redirect is not None:
+                operator = redirect[2].replace("\\\n", "")
+                # ``<(`` / ``>(`` is part of the word. Brace expansion rewrites
+                # ``{2,3}<(cmd)`` into ``2<(cmd)`` before this lexer runs, and
+                # bash does not retokenize the glued digit as descriptor ``2<``.
+                if operator in {"<", ">"} and text.startswith("(", redirect.end()):
+                    redirect = None
+            if redirect is not None:
                 placeholder = f"{marker}{len(literals)}\0"
                 descriptor = redirect[1].replace("\\\n", "")
                 operator = redirect[2].replace("\\\n", "")
@@ -8297,8 +8396,13 @@ def _run_substitutions(
         command = substitution.source.startswith(("$(", "`"))
         if command:
             child.errexit = False
+        body = substitution.body
+        # Static printf folding already removed these escapes. The execution
+        # body kept them, so ``\$name`` and a nested backtick never ran.
+        if substitution.source.startswith("`"):
+            body = _unescape_backtick(body)
         result = _run_text(
-            substitution.body,
+            body,
             child,
             depth + 1,
             out,
