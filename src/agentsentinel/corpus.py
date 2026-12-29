@@ -18,6 +18,16 @@ def _reject_constant(value: str) -> None:
     raise ValueError(f"{value} is not a JSON number")
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate keys: a later ``label`` must not silently win."""
+    value: dict[str, object] = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON object key {key!r}")
+        value[key] = item
+    return value
+
+
 def read_corpus(path: str | Path) -> tuple[CorpusRow, ...]:
     rows: list[CorpusRow] = []
     with Path(path).open("rb") as source:
@@ -31,7 +41,11 @@ def read_corpus(path: str | Path) -> tuple[CorpusRow, ...]:
             if not line.strip():
                 continue
             try:
-                value: object = json.loads(line, parse_constant=_reject_constant)
+                value: object = json.loads(
+                    line,
+                    parse_constant=_reject_constant,
+                    object_pairs_hook=_unique_object,
+                )
             except (ValueError, RecursionError) as exc:
                 raise ValueError(f"{path}:{number}: invalid JSON: {exc}") from exc
             if not isinstance(value, dict) or not isinstance(value.get("trace"), dict):

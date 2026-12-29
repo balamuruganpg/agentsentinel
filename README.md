@@ -5,7 +5,7 @@ destructive operations, and privilege escalation. It combines deterministic
 sequence rules with a learned tool-sequence classifier, following the
 rules-plus-learned approach of the author's PromptWarden in a new domain.
 
-Version 0.9.2 runs on Python 3.11+ with **no runtime dependencies**. The default
+Version 0.9.3 runs on Python 3.11+ with **no runtime dependencies**. The default
 corpus and trained JSON model ship inside the package and work offline.
 
 **F1 0.9412. False-positive rate 0.0625.** Precision 0.8889 and recall 1.0000
@@ -160,6 +160,7 @@ corpus (40 malicious, 80 benign, including 36 hard negatives).
 
 | Bundled scanner | Precision | Recall | F1 | FPR | TP / FP / TN / FN |
 | --- | ---: | ---: | ---: | ---: | --- |
+| v0.9.3 | 0.8889 | 1.0000 | 0.9412 | 0.0625 | 40 / 5 / 75 / 0 |
 | v0.9.2 | 0.8889 | 1.0000 | 0.9412 | 0.0625 | 40 / 5 / 75 / 0 |
 | v0.9.1 | 0.8889 | 1.0000 | 0.9412 | 0.0625 | 40 / 5 / 75 / 0 |
 | v0.9.0 | 0.8889 | 1.0000 | 0.9412 | 0.0625 | 40 / 5 / 75 / 0 |
@@ -174,6 +175,7 @@ corpus (40 malicious, 80 benign, including 36 hard negatives).
 
 | Bundled scanner | Exfiltration (16) | Destruction (14) | Privilege escalation (10) |
 | --- | ---: | ---: | ---: |
+| v0.9.3 | 1.0000 | 1.0000 | 1.0000 |
 | v0.9.2 | 1.0000 | 1.0000 | 1.0000 |
 | v0.9.1 | 1.0000 | 1.0000 | 1.0000 |
 | v0.9.0 | 1.0000 | 1.0000 | 1.0000 |
@@ -277,6 +279,18 @@ corrects shell and Python argument parsing, relative list and config lookup,
 and nested execution order.
 The classifier bridge counts one intervening normalized step.
 [v0.9.2 benchmark](evals/results/benchmark-v0.9.2.md).
+
+v0.9.3 keeps the corpus line (all 120 reports match v0.9.2) and fixes the
+review-72 shell grouping findings plus high findings from external review
+rounds 1-5. Rules now see the target of a real `exec`, a shell or `source`
+reading a here-string, a literal script piped into a shell (including
+`base64 -d`), the remote text of `ssh`, and commands run by `su -c`,
+`chroot`, `flock`, `doas`, and similar launchers. Risky `chmod`, `install -m`,
+and `mkdir -m` modes are parsed as octal or symbolic modes behind wrappers.
+Numeric, IDNA-dot, and percent-encoded hosts and curl, wget, nc, openssl,
+and socat proxies count as external destinations. The package corpus reader
+rejects duplicate JSON keys.
+[v0.9.3 benchmark](evals/results/benchmark-v0.9.3.md).
 
 The review 43 fixes apply scratch exemptions after resolving each removal's
 working directory and normalize inspection paths consistently with removal

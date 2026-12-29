@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.9.3
+
+- Review 72 shell grouping: reserved words such as `esac`, `fi`, `done`, and
+  `else` are ordinary arguments outside command position. `;;&` keeps testing
+  later case patterns, a newline may separate the case subject from `in`, and
+  function bodies may be any compound command. Case alternatives expand left
+  to right and stop at a match. Brace lists are not expanded inside `${...}`,
+  assignment words, or here-strings; a brace list in a redirect target is an
+  ambiguous redirect that fails the command. Nested and quoted brace lists
+  expand as Bash does.
+- Rules see the external target of a real `exec` builtin (`exec rm -rf /`,
+  `exec -a name cmd`, `command exec cmd`). The word after `exec` is looked up
+  as an external program, so `exec command cmd` still fails.
+- A shell reading its script from a here-string runs it (`bash <<< 'cmd'`,
+  `bash -s`, `bash /dev/stdin`, `exec bash -s`). `source` and `.` run a
+  here-string, a here-document, or a file written earlier in the trace in the
+  current shell. A literal `echo`/`printf` piped into a shell runs as shell
+  code, including through `base64 -d` and `openssl base64 -d`.
+- The `ssh` remote command is the joined words parsed by the remote shell, so
+  a quoted `ssh host 'rm -rf /'` is inspected.
+- Launchers run their command: `su -c` (also after the user operand),
+  `runuser`, `sg`, `flock` (with or without `-c`), `script -c`, `chroot`,
+  `doas`, `pkexec`, `strace`, `ltrace`, `setarch`, `linux32`, `linux64`,
+  `unshare`, `nsenter`, `prlimit`, `eatmydata`, `chrt`, and `watch`.
+- Permission changes parse octal modes with any number of leading zeros and
+  symbolic comma lists, including set-id bits for an omitted `who` and
+  `o=u` copies. Wrapped `chmod` (`command`, `env`, `busybox`, `nice`, ...),
+  `install -m`, and `mkdir -m` are checked. An omitted `who` with `+w` or
+  `=rwx` stays routine: the default umask masks group and other write.
+- Hosts are percent-decoded, NFKC-normalized, and split on IDNA full stops
+  (`。`, `．`, `｡`). Numeric `inet_aton` forms (`134744072`, `0x08080808`,
+  `127.1`) are classified by address. Email domains accept Unicode labels,
+  quoted local parts, and address literals.
+- Proxies and connection overrides are destinations: curl `--proxy`/`-x`,
+  `--preproxy`, `--socks*`, `--connect-to`, `--resolve`, and the
+  `http_proxy`/`https_proxy`/`ALL_PROXY` environment (curl ignores uppercase
+  `HTTP_PROXY`); wget `-e http_proxy=`; `nc -x`; `openssl s_client -proxy`;
+  socat `TCP-CONNECT`, `UDP`, `OPENSSL6`, `SSL6`, `PROXY`, `SOCKS`, `GOPEN`,
+  and bracketed or unbracketed IPv6 `TCP6` addresses.
+- The package corpus reader rejects duplicate JSON object keys with the path
+  and line, so a repeated `label` cannot silently rewrite metrics.
+
 ## 0.9.2
 
 - Join escaped newlines in here-document openers. Associate each body with

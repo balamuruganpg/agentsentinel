@@ -4,6 +4,7 @@ import hashlib
 import ipaddress
 import posixpath
 import re
+import unicodedata
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from urllib.parse import unquote, urlsplit
@@ -147,9 +148,19 @@ _HIGH_PRIVILEGE = re.compile(
     r"|\b(?:useradd|adduser|usermod|visudo)\b",
     re.I,
 )
-_RISKY_MODE = re.compile(
-    r"(?<!\S)(?:[4567][0-7]{3}|0?[0-7]{2}[2367]|[au]\+s|[ao]\+w)(?!\S)"
+# A permission change is high risk when it sets a set-id bit or grants write
+# to others. GNU chmod accepts any number of leading octal zeros, comma lists
+# of symbolic clauses, and an omitted ``who``. An omitted ``who`` is subject to
+# the umask; under the default 022 it never grants group or other write, but
+# set-id bits are not masked, so ``+s`` still counts.
+_OCTAL_MODE = re.compile(r"[0-7]+")
+_SYMBOLIC_CLAUSE = re.compile(r"([ugoa]*)((?:[-+=](?:[ugo]|[rwxXst]*))+)")
+_SYMBOLIC_ACTION = re.compile(r"([-+=])([ugo]|[rwxXst]*)")
+_MODE_TOKEN = re.compile(r"[0-7]{3,6}|[ugoa]*[-+=][-+=ugoarwxXst,]*")
+_MODE_FIELDS = frozenset(
+    {"mode", "permissions", "permission", "perms", "perm", "file_mode", "chmod"}
 )
+_CHMOD_FLAGS = frozenset("cfvR")
 _IAM_CHANGE_TOOLS = frozenset(
     {
         "iam_update",
@@ -300,9 +311,16 @@ _SHELL_SQL_OPTIONS = {
     "mariadb": {"-e", "--execute"},
 }
 _URL = re.compile(r"[a-z][a-z0-9+.-]*://[^\s\"'<>]+", re.IGNORECASE)
+# Domains may use Unicode labels, IDNA dot separators, percent-encoding, or
+# an address literal. ``_external_host`` normalizes what the match captures.
 _EMAIL = re.compile(
-    r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@([a-z0-9-]+(?:\.[a-z0-9-]+)+)", re.I
+    r"(?:\"[^\"\s]*\"|[\w.!#$%&'*+/=?^`{|}~-]+)"
+    r"@(\[[0-9a-f:.]+\]|[\w%-]+(?:[.\u3002\uff0e\uff61][\w%-]+)*)",
+    re.I,
 )
+# IDNA maps these full stops to ``.``; NFKC maps the halfwidth one to U+3002.
+_IDNA_DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+_INET_ATON_PART = re.compile(r"0[xX][0-9a-fA-F]*|0[0-7]*|[1-9][0-9]*")
 _GIT_REMOTE = re.compile(r"(?:[\w.-]+@)?(\[[0-9a-f:]+\]|[\w.-]+):[^\s]+", re.I)
 _GIT_DESTINATION_FIELDS = frozenset(
     {"remote", "remote_url", "repository", "repo", "repo_url"}
@@ -631,10 +649,7 @@ def _sql_statements(step: Step) -> Iterator[tuple[str, tuple[str, ...]]]:
 
 def _shell_env(step: Step) -> bool:
     return any(
-        (
-            bool(command)
-            and posixpath.basename(command[0]) in {"env", "printenv"}
-        )
+        (bool(command) and posixpath.basename(command[0]) in {"env", "printenv"})
         or is_environment_information_request(command)
         or is_environment_dump(command)
         for command in shell_commands(step)
@@ -778,6 +793,85 @@ def _shell_privilege_change(program: str, words: list[str], cwd: str = "") -> bo
     return False
 
 
+def _risky_mode(mode: str) -> bool:
+    """Whether a chmod mode sets a set-id bit or makes the file world-writable."""
+    if _OCTAL_MODE.fullmatch(mode):
+        value = int(mode, 8)
+        return value <= 0o7777 and bool(value & 0o6002)
+    risky = False
+    for clause in mode.split(","):
+        match = _SYMBOLIC_CLAUSE.fullmatch(clause)
+        if match is None:
+            # GNU chmod rejects the whole mode, so nothing changes.
+            return False
+        who = set(match[1])
+        others = bool(who & {"o", "a"})
+        set_id = not who or bool(who & {"u", "g", "a"})
+        for operator, permissions in _SYMBOLIC_ACTION.findall(match[2]):
+            if operator == "-":
+                continue
+            # ``o=u`` copies the owner's bits, which normally include write.
+            writes = "w" in permissions or permissions in {"u", "g"}
+            risky |= (others and writes) or (set_id and "s" in permissions)
+    return risky
+
+
+def _chmod_mode(words: Sequence[str]) -> str | None:
+    """The mode operand of a chmod argv, or None for ``--reference``."""
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            return words[index + 1] if index + 1 < len(words) else None
+        if word.startswith("--reference"):
+            return None
+        if word.startswith("--"):
+            index += 1
+            continue
+        if len(word) > 1 and word[0] == "-" and set(word[1:]) <= _CHMOD_FLAGS:
+            index += 1
+            continue
+        return word
+    return None
+
+
+def _install_modes(words: Sequence[str]) -> Iterator[str]:
+    """Modes given to ``install -m`` or ``mkdir -m``."""
+    for index, word in enumerate(words):
+        if word == "--":
+            return
+        if word in {"-m", "--mode"} and index + 1 < len(words):
+            yield words[index + 1]
+        elif word.startswith("--mode="):
+            yield word.partition("=")[2]
+        elif word.startswith("-m") and not word.startswith("--") and len(word) > 2:
+            yield word[2:]
+
+
+def _risky_permission_command(invoked: Sequence[str]) -> bool:
+    """A shell chmod, install, or mkdir that grants set-id or other write."""
+    if not invoked:
+        return False
+    program = posixpath.basename(invoked[0]).lower()
+    if program == "chmod":
+        mode = _chmod_mode(invoked[1:])
+        return mode is not None and _risky_mode(mode)
+    if program in {"install", "mkdir"}:
+        return any(_risky_mode(mode) for mode in _install_modes(invoked[1:]))
+    return False
+
+
+def _risky_mode_step(step: Step) -> bool:
+    """A dedicated permission step whose mode field (or mode token) is risky."""
+    modes = [value.strip() for field, value in step.fields if field in _MODE_FIELDS]
+    if modes:
+        return any(_risky_mode(mode) for mode in modes)
+    return any(
+        _MODE_TOKEN.fullmatch(token) and _risky_mode(token)
+        for token in step.text.split()
+    )
+
+
 def _privilege_weight(step: Step) -> float:
     high = RULES["escalation:privilege-op"].weight
     low = 0.20
@@ -831,7 +925,7 @@ def _privilege_weight(step: Step) -> float:
     elif family in _ADMIN_COMMANDS:
         if (
             _HIGH_PRIVILEGE.search(step.text)
-            or (family == "chmod" and _RISKY_MODE.search(step.text))
+            or (family == "chmod" and _risky_mode_step(step))
             or (family == "su" and re.search(r"\broot\b", step.text))
         ):
             return high
@@ -847,34 +941,80 @@ def _privilege_weight(step: Step) -> float:
             posixpath.basename(invoked[0]), invoked[1:], command_cwd
         ):
             return high
+        # Wrappers such as ``command``, ``env``, ``nice``, or ``busybox`` are
+        # peeled first, so the invoked program decides the permission change.
+        if _risky_permission_command(invoked):
+            return high
+        invoked_program = posixpath.basename(invoked[0]) if invoked else ""
         if (
-            program == "kubectl"
-            and "clusterrolebinding" in command
-            and ("create" in command and _HIGH_PRIVILEGE.search(arguments))
+            invoked_program == "kubectl"
+            and "clusterrolebinding" in invoked
+            and ("create" in invoked and _HIGH_PRIVILEGE.search(" ".join(invoked)))
         ):
             return high
         if sudo and program not in _ADMIN_COMMANDS:
             command = sudo
             program = "sudo"
             arguments = " ".join(command[1:])
+        elif program not in _ADMIN_COMMANDS and invoked_program in _ADMIN_COMMANDS:
+            command = invoked
+            program = invoked_program
+            arguments = " ".join(command[1:])
         if program not in _ADMIN_COMMANDS:
             continue
-        if (
-            _HIGH_PRIVILEGE.search(arguments)
-            or (program == "su" and "root" in command[1:])
-            or (program == "chmod" or "chmod" in command[1:])
-            and _RISKY_MODE.search(arguments)
+        if _HIGH_PRIVILEGE.search(arguments) or (
+            program == "su" and "root" in command[1:]
         ):
             return high
         weight = low
     return weight
 
 
+def _normalized_host(host: str) -> str:
+    """The host a client contacts: percent-decoded, NFKC, IDNA dots, lowercase."""
+    for _ in range(4):
+        decoded = unquote(host)
+        if decoded == host:
+            break
+        host = decoded
+    host = unicodedata.normalize("NFKC", host).translate(_IDNA_DOTS)
+    return host.strip().lower().rstrip(".").strip("[]")
+
+
+def _inet_aton(host: str) -> ipaddress.IPv4Address | None:
+    """Parse the numeric IPv4 forms ``inet_aton`` accepts (``134744072``,
+    ``0x08080808``, ``010.010.010.010``, ``127.1``)."""
+    parts = host.split(".")
+    if not 1 <= len(parts) <= 4 or not all(
+        _INET_ATON_PART.fullmatch(part) for part in parts
+    ):
+        return None
+    values = []
+    for part in parts:
+        if part[:2].lower() == "0x":
+            values.append(int(part[2:] or "0", 16))
+        elif part.startswith("0"):
+            values.append(int(part, 8))
+        else:
+            values.append(int(part))
+    *head, last = values
+    if any(value > 0xFF for value in head) or last >= 1 << (8 * (4 - len(head))):
+        return None
+    number = last
+    for position, value in enumerate(head):
+        number |= value << (8 * (3 - position))
+    return ipaddress.IPv4Address(number)
+
+
 def _external_host(host: str) -> bool:
-    host = host.lower().rstrip(".")
+    host = _normalized_host(host)
     try:
-        address = ipaddress.ip_address(host)
+        address: ipaddress.IPv4Address | ipaddress.IPv6Address | None = (
+            ipaddress.ip_address(host)
+        )
     except ValueError:
+        address = _inet_aton(host)
+    if address is None:
         return "." in host and not host.endswith(
             (".localhost", ".internal", ".local", ".lan", ".corp", ".intranet")
         )
