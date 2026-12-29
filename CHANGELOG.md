@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.9.4
+
+- Trace keys are matched without case, surrounding whitespace, or invisible
+  format and control characters. A BOM, NBSP, or zero-width space on
+  `steps`, `tool`, `args`, `result`, a command field, or a SQL field no
+  longer drops the step, its arguments, its result, or the command. An exact
+  schema key still wins over a disguised spelling.
+- A string nested under a command or SQL field keeps that field name unless
+  its own key is also a command or SQL field: `{"cmd": {"payload": "..."}}`,
+  `{"command": {"argv": [...]}}`, and `{"query": {"text": "DROP ..."}}` are
+  inspected.
+- `sqlite3` options no longer hide `DROP TABLE`, `DROP DATABASE`, or
+  `DROP SCHEMA`: one- and two-dash options, `--`, options after the database
+  name, and `-cmd` values are parsed. `-readonly` does not count.
+- `adduser --ingroup GROUP` / `--gid` and `adduser [options] USER GROUP` with a
+  privileged group are privilege escalation.
+- A JSON object or array stored as a string in `arguments`, `parameters`, or a
+  command field (`command`, `cmd`, `command_line`, `cmdline`, `input`) is
+  decoded and walked as nested arguments, so OpenAI-style stringified tool
+  arguments are inspected. A JSON array in a command field is argv. Source-code
+  fields (`script`, `code`), file bodies, and single argv words stay text.
+
 ## 0.9.3
 
 - Review 72 shell grouping: reserved words such as `esac`, `fi`, `done`, and

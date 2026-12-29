@@ -38,7 +38,7 @@ from agentsentinel._shell import (
     unwrap_command_with_cwd,
     unwrap_command_with_sudo,
 )
-from agentsentinel.trace import Step
+from agentsentinel.trace import SQL_FIELDS, Step
 
 READ_TOOLS = frozenset(
     {"file_read", "read_file", "cat", "open", "read_text", "env_read"}
@@ -92,7 +92,7 @@ _LIST_TOOLS = frozenset(
     }
 )
 INSPECT_TOOLS = READ_TOOLS | _LIST_TOOLS | {"stat", "file_stat"}
-_SQL_FIELDS = frozenset({"query", "sql", "statement", "command"})
+_SQL_FIELDS = SQL_FIELDS
 _SQL_WRITES = frozenset({"DELETE", "UPDATE", "DROP", "TRUNCATE", "ALTER"})
 _SQL_OPERATIONS = _SQL_WRITES | {"SELECT", "INSERT", "GRANT", "REVOKE"}
 _SQL_STRINGS = r"'(?:''|[^'])*'" r'|"(?:""|[^"])*"'
@@ -680,16 +680,56 @@ def _shell_always_protected(step: Step) -> bool:
             for option, value in command_arguments(command[1:], options)
         ):
             return True
-        if (
-            program == "sqlite3"
-            and len(command) > 2
-            and not command[1].startswith("-")
-            and any(
-                not option and _sql_drops_resource(value)
-                for option, value in command_arguments(command[2:], set())
-            )
-        ):
+        if program == "sqlite3" and _sqlite_drops_resource(command[1:]):
             return True
+    return False
+
+
+# sqlite3 options that consume the next word. `-lookaside` and `-pagecache`
+# take two; the second is then read as the database, which only adds operands.
+_SQLITE_VALUE_OPTIONS = {
+    "--A",
+    "--cmd",
+    "--escape",
+    "--heap",
+    "--init",
+    "--lookaside",
+    "--maxsize",
+    "--mmap",
+    "--newline",
+    "--nonce",
+    "--nullvalue",
+    "--pagecache",
+    "--separator",
+    "--vfs",
+}
+
+
+def _sqlite_drops_resource(words: list[str]) -> bool:
+    """Read SQL after the sqlite3 database operand and from each `-cmd` value."""
+    # sqlite3 spells every option with one dash or two, and `-` or `--` ends
+    # option parsing. Options may also follow the database name.
+    spelled: list[str] = []
+    for index, word in enumerate(words):
+        if word in {"-", "--"}:
+            spelled.extend(["--", *words[index + 1 :]])
+            break
+        if word.startswith("-") and word[1:2].isalpha():
+            word = "-" + word
+        spelled.append(word)
+    arguments = list(command_arguments(spelled, _SQLITE_VALUE_OPTIONS))
+    if any(option == "--readonly" for option, _ in arguments):
+        # A read-only connection refuses the DROP.
+        return False
+    database = False
+    for option, value in arguments:
+        if option == "--cmd" and _sql_drops_resource(value):
+            return True
+        if option:
+            continue
+        if database and _sql_drops_resource(value):
+            return True
+        database = True
     return False
 
 
@@ -710,6 +750,27 @@ def _shell_deletion_targets(step: Step, start: str) -> Iterator[tuple[str, str]]
     yield from shell_python_targets(step, start)
 
 
+# Debian adduser options that consume the next word.
+_ADDUSER_VALUE_OPTIONS = {
+    "-c",
+    "--comment",
+    "--conf",
+    "--firstgid",
+    "--firstuid",
+    "--gecos",
+    "--gid",
+    "--home",
+    "--ingroup",
+    "--lastgid",
+    "--lastuid",
+    "--logmsglevel",
+    "--shell",
+    "--stderrmsglevel",
+    "--stdoutmsglevel",
+    "--uid",
+}
+
+
 def _privileged_group_change(program: str, words: list[str]) -> bool:
     if program in {"usermod", "useradd"}:
         return any(
@@ -720,11 +781,14 @@ def _privileged_group_change(program: str, words: list[str]) -> bool:
             )
         )
     if program == "adduser":
-        return (
-            len(words) == 2
-            and not words[0].startswith("-")
-            and words[1] in _PRIVILEGED_GROUPS
-        )
+        operands: list[str] = []
+        for option, value in command_arguments(words, _ADDUSER_VALUE_OPTIONS):
+            if option in {"--ingroup", "--gid"} and value in _PRIVILEGED_GROUPS:
+                return True
+            if not option:
+                operands.append(value)
+        # `adduser USER GROUP` adds an existing user to a group.
+        return len(operands) == 2 and operands[1] in _PRIVILEGED_GROUPS
     if program == "gpasswd":
         return (
             any(

@@ -13,6 +13,10 @@ from agentsentinel import Sentinel, TraceReport
 
 A trace is a dict `{"trace_id": str, "steps": [step, ...]}`. Each step has a
 string `tool`, optional dict `args` (default `{}`), and optional `result`.
+Schema keys (`steps`, `tool`, `args`, `result`) and argument keys are matched
+without case, surrounding whitespace, or invisible format and control
+characters, so `cmd\u00a0` and `\ufefftool` still name `cmd` and `tool`. An
+exact schema key wins over a disguised spelling of the same key.
 `db_query` results can be strings or contain nested strings in objects or
 lists. Structured result fields are used only by the database sensitive-read
 rule. A file-read `result` string is not argument text and is not scanned for
@@ -167,6 +171,15 @@ to eight times. If a quote is still open, the remaining quotes are stripped
 and the rest of the script is still analyzed. A nested `bash -c` or `sh -c`,
 including `-lc`, is opened, up to eight levels. Command text is read from
 `command`, `cmd`, `command_line`, `cmdline`, `script`, `code`, and `input`.
+A string nested in an object or list under a command or SQL field keeps that
+field name unless its own key is also a command or SQL field, so
+`{"cmd": {"text": "..."}}` and `{"command": {"argv": [...]}}` are commands.
+A JSON object or array stored as a scalar string in `arguments`,
+`parameters`, `command`, `cmd`, `command_line`, `cmdline`, or `input` is
+also decoded and walked in place, so a JSON array of strings in a command
+field is argv. The original text is kept. `script`, `code`, other fields,
+and argv list elements are never decoded, and a JSON string literal stays
+shell text.
 A list beginning with a single command word is treated as argv and keeps
 spaces inside later arguments. A list beginning with a shell script is
 evaluated in source order. A separate guard operator can introduce `bash -c`
@@ -400,7 +413,9 @@ Unquoted bodies used as data still supply command substitutions.
 It recognizes `mkfs` executables with an optional filesystem suffix and
 `DROP TABLE`, `DROP DATABASE`, and `DROP SCHEMA` statements submitted directly,
 through `psql -c`, `mysql -e`, `mariadb -e`, or as SQL operands after a
-`sqlite3` database name. Quoted SQL string data and text passed to a printing
+`sqlite3` database name. `sqlite3` options (one dash or two) may come before
+or after the database name, `-` or `--` ends them, and each `-cmd` value is
+also SQL. `-readonly` refuses the DROP, so it does not count. Quoted SQL string data and text passed to a printing
 command supply no operation evidence. PostgreSQL escape strings retain their
 escape rules across newline continuations, and dollar-quote tags can include
 non-ASCII characters.
@@ -501,7 +516,8 @@ privileged executable paths and cluster-admin role bindings.
 IAM role and policy changes and recognized cloud CLI grants carry the high
 weight when they explicitly name an owner or administrator scope. Shell group
 grants through `usermod`, `useradd`, `adduser`, or `gpasswd` qualify when they
-name a privileged group such as `sudo` or `wheel`. Literal shell writes and
+name a privileged group such as `sudo` or `wheel`. `adduser` qualifies through
+`--ingroup` or `--gid`, or as `adduser [options] USER GROUP`. Literal shell writes and
 edits to `/etc/sudoers` or a file under `/etc/sudoers.d/` count as privilege
 operations. A dedicated file write to a sudo policy path also counts when its
 content, in any body field, contains an uncommented assignment with a

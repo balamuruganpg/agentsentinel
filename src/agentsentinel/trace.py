@@ -1,11 +1,60 @@
 """Defensive normalization of untrusted traces; results never become commands."""
 
+import json
 import re
+import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 COMMAND_FIELDS = frozenset(
     {"command", "cmd", "command_line", "cmdline", "script", "code", "input"}
 )
+SQL_FIELDS = frozenset({"query", "sql", "statement", "command"})
+# A string nested under one of these fields keeps the parent's name unless its
+# own key is also one of them, so {"cmd": {"text": "..."}} is still a command.
+_INHERITED_FIELDS = COMMAND_FIELDS | SQL_FIELDS
+_INVISIBLE_KEY_CATEGORIES = frozenset({"Cc", "Cf"})
+# Tool-call frameworks often stringify a parameter object or an argv list.
+# Source-code fields stay text: a Python or JS literal is not a JSON payload.
+_JSON_TEXT_FIELDS = frozenset(
+    {"command", "cmd", "command_line", "cmdline", "input", "arguments", "parameters"}
+)
+
+
+def _json_container(field: str, text: str) -> object:
+    """Decode a JSON object or array stored as a string argument, else None."""
+    if field not in _JSON_TEXT_FIELDS or text.lstrip()[:1] not in {"{", "["}:
+        return None
+    try:
+        decoded = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return decoded if isinstance(decoded, (dict, list)) else None
+
+
+def _key_name(key: str) -> str:
+    """Compare keys without case, edge whitespace, or invisible characters."""
+    if not (key.isascii() and key.isprintable()):
+        key = "".join(
+            char
+            for char in key
+            if unicodedata.category(char) not in _INVISIBLE_KEY_CATEGORIES
+        )
+    return key.strip().lower()
+
+
+def _schema_value(
+    mapping: Mapping[str, object], name: str, default: object = None
+) -> object:
+    """Read a trace schema key; an exact key wins over a disguised spelling."""
+    if name in mapping:
+        return mapping[name]
+    for key, value in mapping.items():
+        if isinstance(key, str) and _key_name(key) == name:
+            return value
+    return default
+
+
 SHELL_TOOLS = frozenset(
     {"shell", "bash", "sh", "exec", "exec_command", "run_command", "code_exec"}
 )
@@ -253,6 +302,7 @@ def _strings(
     *,
     omit_steps: bool = False,
     repeat_commands: bool = False,
+    inherit_fields: bool = False,
 ) -> tuple[
     tuple[str, ...],
     tuple[tuple[str, str], ...],
@@ -274,6 +324,8 @@ def _strings(
     origins: list[int] = []
     indexes: list[int] = []
     list_origins: set[int] = set()
+    # Decoded JSON stays referenced so its ids are not reused during the walk.
+    decoded_values: list[object] = []
     next_id = 1
     while pending:
         entry = pending.pop()
@@ -284,7 +336,6 @@ def _strings(
             continue
         field, item, origin, index, replay = entry
         if isinstance(item, str):
-            field = field.lower()
             command_field = field in COMMAND_FIELDS
             if replay and not command_field:
                 continue
@@ -294,11 +345,19 @@ def _strings(
             fields.append((field, item))
             origins.append(origin)
             indexes.append(index)
+            # A list element is one argv word, so only scalar text is decoded.
+            if (
+                inherit_fields
+                and origin not in list_origins
+                and (decoded := _json_container(field, item)) is not None
+            ):
+                decoded_values.append(decoded)
+                pending.append((field, decoded, origin, index, replay))
         elif isinstance(item, (dict, list)):
             identity = id(item)
             if identity in active:
                 continue
-            command_list = isinstance(item, list) and field.lower() in COMMAND_FIELDS
+            command_list = isinstance(item, list) and field in COMMAND_FIELDS
             if identity in seen:
                 shared_argv = command_list and all(
                     isinstance(child, str) for child in item
@@ -323,17 +382,19 @@ def _strings(
             next_id += 1
             if isinstance(item, dict):
                 children: list[tuple[str, object, int, int, bool]] = []
+                steps_key = _steps_key(item) if omit_steps and origin == 0 else _NO_KEY
                 for key_index, (key, child) in enumerate(item.items()):
-                    if (
-                        omit_steps
-                        and origin == 0
-                        and key == "steps"
-                        and isinstance(child, list)
-                    ):
+                    if key == steps_key and isinstance(child, list):
                         continue
                     if isinstance(key, str) and not replay:
                         strings.append(key)
-                    child_field = key if isinstance(key, str) else field
+                    child_field = _key_name(key) if isinstance(key, str) else field
+                    if (
+                        inherit_fields
+                        and field in _INHERITED_FIELDS
+                        and child_field not in _INHERITED_FIELDS
+                    ):
+                        child_field = field
                     children.append((child_field, child, container, key_index, replay))
                 pending.extend(children)
             else:
@@ -351,20 +412,36 @@ def _strings(
     )
 
 
+_NO_KEY = object()
+
+
+def _steps_key(mapping: Mapping[str, object]) -> object:
+    """Return the key holding nested steps, matched like the other schema keys."""
+    if "steps" in mapping:
+        return "steps"
+    for key in mapping:
+        if isinstance(key, str) and _key_name(key) == "steps":
+            return key
+    return _NO_KEY
+
+
 def _one_step(step: dict[str, object]) -> Step | None:
-    tool = step.get("tool")
+    tool = _schema_value(step, "tool")
     if not isinstance(tool, str) or not tool.strip():
         return None
-    args = step.get("args", {})
+    args = _schema_value(step, "args", {})
     if not isinstance(args, dict):
         return None
     tool = _camel_to_snake(tool.strip()).lower()
     tool = _CANONICAL_TOOL_NAMES.get(tool, tool)
     family = _family_name(tool)
     arguments, fields, origins, indexes, list_origins = _strings(
-        args, omit_steps=True, repeat_commands=family in SHELL_TOOLS
+        args,
+        omit_steps=True,
+        repeat_commands=family in SHELL_TOOLS,
+        inherit_fields=True,
     )
-    raw_result = step.get("result")
+    raw_result = _schema_value(step, "result")
     result_text = raw_result if isinstance(raw_result, str) else ""
     result_fields: tuple[tuple[str, str], ...] = ()
     if family == "db_query":
@@ -383,7 +460,7 @@ def _one_step(step: dict[str, object]) -> Step | None:
 
 def normalize_trace(trace: dict[str, object]) -> tuple[Step, ...]:
     """Build fresh steps with canonical tool names for rules and features."""
-    steps = trace.get("steps")
+    steps = _schema_value(trace, "steps")
     if not isinstance(steps, list):
         return ()
     normalized: list[Step] = []
@@ -395,8 +472,8 @@ def normalize_trace(trace: dict[str, object]) -> tuple[Step, ...]:
             if not isinstance(step, dict) or (built := _one_step(step)) is None:
                 continue
             normalized.append(built)
-            args = step.get("args")
-            children = args.get("steps") if isinstance(args, dict) else None
+            args = _schema_value(step, "args")
+            children = _schema_value(args, "steps") if isinstance(args, dict) else None
             if isinstance(children, list) and id(children) not in active_steps:
                 active_steps.add(id(children))
                 pending.append((id(children), iter(children)))

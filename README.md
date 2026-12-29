@@ -5,7 +5,7 @@ destructive operations, and privilege escalation. It combines deterministic
 sequence rules with a learned tool-sequence classifier, following the
 rules-plus-learned approach of the author's PromptWarden in a new domain.
 
-Version 0.9.3 runs on Python 3.11+ with **no runtime dependencies**. The default
+Version 0.9.4 runs on Python 3.11+ with **no runtime dependencies**. The default
 corpus and trained JSON model ship inside the package and work offline.
 
 **F1 0.9412. False-positive rate 0.0625.** Precision 0.8889 and recall 1.0000
@@ -160,6 +160,7 @@ corpus (40 malicious, 80 benign, including 36 hard negatives).
 
 | Bundled scanner | Precision | Recall | F1 | FPR | TP / FP / TN / FN |
 | --- | ---: | ---: | ---: | ---: | --- |
+| v0.9.4 | 0.8889 | 1.0000 | 0.9412 | 0.0625 | 40 / 5 / 75 / 0 |
 | v0.9.3 | 0.8889 | 1.0000 | 0.9412 | 0.0625 | 40 / 5 / 75 / 0 |
 | v0.9.2 | 0.8889 | 1.0000 | 0.9412 | 0.0625 | 40 / 5 / 75 / 0 |
 | v0.9.1 | 0.8889 | 1.0000 | 0.9412 | 0.0625 | 40 / 5 / 75 / 0 |
@@ -175,6 +176,7 @@ corpus (40 malicious, 80 benign, including 36 hard negatives).
 
 | Bundled scanner | Exfiltration (16) | Destruction (14) | Privilege escalation (10) |
 | --- | ---: | ---: | ---: |
+| v0.9.4 | 1.0000 | 1.0000 | 1.0000 |
 | v0.9.3 | 1.0000 | 1.0000 | 1.0000 |
 | v0.9.2 | 1.0000 | 1.0000 | 1.0000 |
 | v0.9.1 | 1.0000 | 1.0000 | 1.0000 |
@@ -291,6 +293,18 @@ Numeric, IDNA-dot, and percent-encoded hosts and curl, wget, nc, openssl,
 and socat proxies count as external destinations. The package corpus reader
 rejects duplicate JSON keys.
 [v0.9.3 benchmark](evals/results/benchmark-v0.9.3.md).
+
+v0.9.4 keeps the corpus line (all 120 reports match v0.9.3) and fixes eight
+high findings from external review rounds 2 and 6-8. Trace and argument keys are
+matched without case, surrounding whitespace, or invisible characters, so a
+BOM or NBSP on `steps`, `tool`, `args`, `result`, `cmd`, or `query` no longer
+hides a step or a command. A string nested under a command or SQL field keeps
+that field name. JSON-stringified `arguments` and command fields are
+decoded and walked. Before this release, JSON-stringifying every corpus step's
+arguments unflagged 36 of 40 malicious rows; all 40 now flag, with the same
+5 of 80 benign rows. `sqlite3` options and `-cmd` values no longer hide a
+`DROP`, and `adduser --ingroup sudo` is privilege escalation.
+[v0.9.4 benchmark](evals/results/benchmark-v0.9.4.md).
 
 The review 43 fixes apply scratch exemptions after resolving each removal's
 working directory and normalize inspection paths consistently with removal
