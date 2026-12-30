@@ -5,7 +5,7 @@ destructive operations, and privilege escalation. It combines deterministic
 sequence rules with a learned tool-sequence classifier, following the
 rules-plus-learned approach of the author's PromptWarden in a new domain.
 
-Version 0.9.4 runs on Python 3.11+ with **no runtime dependencies**. The default
+Version 0.9.5 runs on Python 3.11+ with **no runtime dependencies**. The default
 corpus and trained JSON model ship inside the package and work offline.
 
 **F1 0.9412. False-positive rate 0.0625.** Precision 0.8889 and recall 1.0000
@@ -160,6 +160,7 @@ corpus (40 malicious, 80 benign, including 36 hard negatives).
 
 | Bundled scanner | Precision | Recall | F1 | FPR | TP / FP / TN / FN |
 | --- | ---: | ---: | ---: | ---: | --- |
+| v0.9.5 | 0.8889 | 1.0000 | 0.9412 | 0.0625 | 40 / 5 / 75 / 0 |
 | v0.9.4 | 0.8889 | 1.0000 | 0.9412 | 0.0625 | 40 / 5 / 75 / 0 |
 | v0.9.3 | 0.8889 | 1.0000 | 0.9412 | 0.0625 | 40 / 5 / 75 / 0 |
 | v0.9.2 | 0.8889 | 1.0000 | 0.9412 | 0.0625 | 40 / 5 / 75 / 0 |
@@ -176,6 +177,7 @@ corpus (40 malicious, 80 benign, including 36 hard negatives).
 
 | Bundled scanner | Exfiltration (16) | Destruction (14) | Privilege escalation (10) |
 | --- | ---: | ---: | ---: |
+| v0.9.5 | 1.0000 | 1.0000 | 1.0000 |
 | v0.9.4 | 1.0000 | 1.0000 | 1.0000 |
 | v0.9.3 | 1.0000 | 1.0000 | 1.0000 |
 | v0.9.2 | 1.0000 | 1.0000 | 1.0000 |
@@ -305,6 +307,14 @@ arguments unflagged 36 of 40 malicious rows; all 40 now flag, with the same
 5 of 80 benign rows. `sqlite3` options and `-cmd` values no longer hide a
 `DROP`, and `adduser --ingroup sudo` is privilege escalation.
 [v0.9.4 benchmark](evals/results/benchmark-v0.9.4.md).
+
+v0.9.5 keeps the corpus line (all 120 reports match v0.9.4) and fixes six
+high findings from external review rounds 1 and 4, plus two medium ones.
+Unquoted `$a` and `${IFS}` expansions are word-split, a shell reading a
+literal process substitution or a here-string decoded by `base64 -d` runs it,
+and commands passed to the system shell by inline Python, Node, Perl, Ruby,
+PHP, Lua, or awk programs are inspected. `find -delete` and `select` loops are
+handled. [v0.9.5 benchmark](evals/results/benchmark-v0.9.5.md).
 
 The review 43 fixes apply scratch exemptions after resolving each removal's
 working directory and normalize inspection paths consistently with removal

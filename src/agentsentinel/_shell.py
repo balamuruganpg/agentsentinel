@@ -2635,7 +2635,7 @@ def _heredoc_keyword_body(
             actions.extend(body_actions)
             ok = body_ok
         return index, ok, actions
-    if token == "for" and _compound_ahead(tokens, index, "do"):
+    if token in {"for", "select"} and _compound_ahead(tokens, index, "do"):
         index += 2
         words: list[str] = []
         saw_in = False
@@ -3902,6 +3902,108 @@ def _expand_names(value: str, known: _Assignments) -> str:
         return binding if binding is not None else ""
 
     return _SHELL_NAME.sub(replace, value)
+
+
+_DEFAULT_IFS = " \t\n"
+_IFS_REFERENCE = re.compile(r"\$\{IFS\}|\$IFS(?![A-Za-z0-9_])")
+_WHOLE_NAME = re.compile(
+    r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))\Z"
+)
+
+
+def _unquoted_expansion_names(text: str) -> frozenset[str]:
+    """Names expanded outside quotes somewhere in ``text``.
+
+    Lexing removes quotes, so ``$a`` and ``"$a"`` become the same token. Bash
+    splits only an unquoted expansion into fields. A substitution body inside
+    double quotes is skipped here: its own run sees it unquoted.
+    """
+    if "$" not in text:
+        return frozenset()
+    names: set[str] = set()
+    quote = ""
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if quote == "'":
+            if char == "'":
+                quote = ""
+            index += 1
+        elif char == "\\":
+            index += 2
+        elif quote:
+            if char == '"':
+                quote = ""
+            elif text.startswith("$(", index):
+                end = _balanced_paren(text, index + 1)
+                index = end if end is not None else length
+                continue
+            index += 1
+        elif char in "'\"":
+            quote = char
+            index += 1
+        elif char == "$" and (match := _SHELL_NAME.match(text, index)):
+            names.add(match.group(1) or match.group(2))
+            index = match.end()
+        else:
+            index += 1
+    return frozenset(names)
+
+
+def _field_separator(dirs: "_Dirs") -> str | None:
+    """Current IFS when it is literal and splits, else None."""
+    if "IFS" not in dirs.assignments:
+        return _DEFAULT_IFS
+    ifs = dirs.assignments["IFS"]
+    # ``IFS=`` disables splitting. Unset IFS splits, but ``$IFS`` is empty.
+    return ifs or None
+
+
+def _split_fields(
+    tokens: list[str], words: list[str], literals: dict[str, str], dirs: "_Dirs"
+) -> list[str]:
+    """Word-split unquoted ``$NAME`` and ``${IFS}`` words of a simple command.
+
+    ``a='rm -rf /'; $a`` runs ``rm`` with two arguments, and
+    ``rm${IFS}-rf${IFS}/`` is three words. Only a whole-word ``$NAME`` with a
+    literal binding and a word holding ``$IFS`` are split, and only when the
+    text expands that name outside quotes. Assignment words, redirect targets,
+    and ``[[`` operands are never split.
+    """
+    names = dirs.split_names
+    ifs = _field_separator(dirs)
+    if not names or ifs is None or len(tokens) != len(words) or words[:1] == ["[["]:
+        return words
+    separators = f"[{re.escape(ifs)}]+"
+    fields: list[str] = []
+    skip = False
+    for token, word in zip(tokens, words, strict=True):
+        if skip or _is_redirect(token, literals):
+            skip = not skip
+            fields.append(word)
+            continue
+        if type(word) is not str or _ASSIGN_PREFIX.match(token):
+            fields.append(word)
+            continue
+        whole = _WHOLE_NAME.match(token)
+        name = (whole.group(1) or whole.group(2)) if whole else None
+        binding = dirs.assignments.get(name) if name and name != "IFS" else None
+        if name in names and binding and _NON_LITERAL.isdisjoint(binding):
+            fields.extend(part for part in re.split(separators, word) if part)
+        elif (
+            "IFS" in names
+            and "IFS" not in dirs.assignments
+            and _IFS_REFERENCE.search(token)
+            and "${" not in _IFS_REFERENCE.sub("", token)
+        ):
+            pieces = _IFS_REFERENCE.split(token)
+            fields.extend(
+                _shown_word(piece, literals, dirs) for piece in pieces if piece
+            )
+        else:
+            fields.append(word)
+    return fields
 
 
 def _parameter_end(text: str, index: int, quote: str) -> int | None:
@@ -5254,6 +5356,9 @@ _COMPOUND_PARSERS = {
     "while": _parse_loop_piece,
     "until": _parse_loop_piece,
     "for": _parse_for_piece,
+    # ``select NAME in WORDS; do ...; done`` has the ``for`` grammar. Its body
+    # runs once a selection is read, so it is walked like a ``for`` body.
+    "select": _parse_for_piece,
     "case": _parse_case_piece,
 }
 
@@ -7052,6 +7157,8 @@ class _Dirs:
     set_options: set[str] = _field(default_factory=lambda: set(_DEFAULT_SET_OPTIONS))
     heredoc_literals: dict[str, str] = _field(default_factory=dict)
     input_fds: _InputRoutes = _field(default_factory=dict)
+    # Names the running text expands outside quotes (see _split_fields).
+    split_names: frozenset[str] = frozenset()
 
     def variable_scope(self, name: str) -> dict[str, _VariableAttributes]:
         """Look up the attribute in the innermost declaring function first."""
@@ -7150,6 +7257,7 @@ def _copy_dirs(dirs: _Dirs) -> _Dirs:
         set_options=set(dirs.set_options),
         heredoc_literals=dirs.heredoc_literals,
         input_fds=dict(dirs.input_fds),
+        split_names=dirs.split_names,
     )
 
 
@@ -8485,6 +8593,24 @@ def _find_execs(words: list[str]) -> list[list[str]]:
     path = ""
     reachable = True
     found: list[list[str]] = []
+
+    def visited_target() -> str:
+        if paths and path and not any(char in path for char in "*?["):
+            candidate = posixpath.normpath(path)
+            if any(
+                candidate == (root := posixpath.normpath(base))
+                or candidate.startswith(root.rstrip("/") + "/")
+                or (root == "." and not candidate.startswith(("/", "../")))
+                for base in paths
+            ):
+                return path
+        elif paths and name and not any(char in name for char in "*?["):
+            base = paths[0]
+            return name if name.startswith("/") else posixpath.join(base, name)
+        elif len(paths) == 1:
+            return paths[0]
+        return ""
+
     index = 0
     while index < len(words):
         word = words[index]
@@ -8516,23 +8642,16 @@ def _find_execs(words: list[str]) -> list[list[str]]:
                 index += 1
             if index < len(words):
                 index += 1
-            target = ""
-            if paths and path and not any(char in path for char in "*?["):
-                candidate = posixpath.normpath(path)
-                if any(
-                    candidate == (root := posixpath.normpath(base))
-                    or candidate.startswith(root.rstrip("/") + "/")
-                    or (root == "." and not candidate.startswith(("/", "../")))
-                    for base in paths
-                ):
-                    target = path
-            elif paths and name and not any(char in name for char in "*?["):
-                base = paths[0]
-                target = name if name.startswith("/") else posixpath.join(base, name)
-            elif len(paths) == 1:
-                target = paths[0]
+            target = visited_target()
             if reachable and command and target:
                 found.append([target if part == "{}" else part for part in command])
+            continue
+        if word == "-delete":
+            # -delete unlinks every visited name, depth first, like rm -r -f.
+            target = visited_target()
+            if reachable and target:
+                found.append(["rm", "-r", "-f", "--", target])
+            index += 1
             continue
         if word.startswith("-"):
             index += 1
@@ -8626,11 +8745,20 @@ def _literal_output(invoked: list[str]) -> str | None:
     if program == "printf" and len(invoked) >= 2:
         return _apply_printf(_decode_printf_escapes(invoked[1]), invoked[2:])
     if program == "echo":
-        args = [
-            word for word in invoked[1:] if word != "-n" and not word.startswith("-")
-        ]
-        newline = "-n" not in invoked[1:]
-        return " ".join(args) + ("\n" if newline else "")
+        # Bash echo reads only leading -n/-e/-E words as options, so the
+        # ``-rf`` in ``echo rm -rf /`` is printed.
+        args = invoked[1:]
+        newline = True
+        escapes = False
+        while args and re.fullmatch(r"-[neE]+", args[0]):
+            newline = newline and "n" not in args[0]
+            for flag in args[0][1:]:
+                escapes = flag == "e" if flag in "eE" else escapes
+            args = args[1:]
+        text = " ".join(args)
+        if escapes:
+            text = _decode_printf_escapes(text)
+        return text + ("\n" if newline else "")
     return None
 
 
@@ -8682,12 +8810,34 @@ def _piped_script(produced: list[list[str]]) -> str | None:
         for option, _ in command_arguments(shell[1:], set())
     ):
         return None
+    stages = invoked[1:-1]
     text = _literal_output(invoked[0])
-    for stage in invoked[1:-1]:
+    if text is None:
+        # ``base64 -d <<< cm0g... | sh``: a decoder whose stdin is a here-string.
+        text, first = _herestring_stdin(invoked[0])
+        stages = [first, *stages]
+    for stage in stages:
         if text is None:
             return None
         text = _decoded_stage(stage, text)
     return text
+
+
+def _herestring_stdin(words: list[str]) -> tuple[str | None, list[str]]:
+    """Here-string text a command reads on stdin, and its words without redirects."""
+    text: str | None = None
+    plain: list[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if _is_redirect(word, {}) and index + 1 < len(words):
+            if _uses_descriptor(word, "0") and word in {"<", "<<", "<<<", "<>"}:
+                text = words[index + 1] + "\n" if word == "<<<" else None
+            index += 2
+            continue
+        plain.append(word)
+        index += 1
+    return text, plain
 
 
 def _note_generated_file(words: list[str], cwd: str) -> None:
@@ -8835,6 +8985,74 @@ def _descriptor_script(descriptors: _InputRoutes, fd: str | None) -> str:
         return ""
     body, route.body = route.body, ""
     return body
+
+
+def _literal_pipeline_output(body: str, dirs: "_Dirs") -> str:
+    """Output of a literal ``printf``/``echo`` pipeline, optionally base64-decoded."""
+    tokens, literals = _execution_tokens(
+        body, group_braces=True, capture_substitutions=True
+    )
+    stages: list[list[str]] = [[]]
+    for token in _separate_control_tokens(tokens):
+        if token == "|":
+            stages.append([])
+        elif token in _LIST_END | _PIPES | {"(", ")"} or isinstance(
+            literals.get(token), _ShellExpansion
+        ):
+            return ""
+        else:
+            stages[-1].append(token)
+    produced = [_restore_words(stage, literals, dirs) for stage in stages if stage]
+    if len(produced) != len(stages):
+        return ""
+    return _piped_script([*produced, ["sh"]]) or ""
+
+
+def _process_substitution_script(
+    words: list[str],
+    shell_args: list[str],
+    startup: _ShellStartup,
+    source: tuple[list[str], dict[str, str]],
+    dirs: "_Dirs",
+) -> str:
+    """Script a shell reads from a literal process substitution.
+
+    ``bash <(printf 'cmd')`` and ``bash -s < <(printf 'cmd')`` run the
+    producer's output, like ``printf 'cmd' | bash``.
+    """
+    tokens, literals = source
+    bodies = [
+        literal.body
+        for token in _move_leading_redirects(tokens, literals)
+        if isinstance(literal := literals.get(token), _ShellSubstitution)
+        and literal == "__procsub__"
+    ]
+    positions = [index for index, word in enumerate(words) if word == "__procsub__"]
+    if not bodies or len(bodies) != len(positions):
+        return ""
+    fd = _startup_input_fd(shell_args, startup)
+    chosen: int | None = None
+    if fd is None and startup.operand < len(shell_args):
+        operand = shell_args[startup.operand]
+        chosen = next(
+            (order for order, index in enumerate(positions) if words[index] is operand),
+            None,
+        )
+    elif fd is not None:
+        # The last input redirect of the shell's script descriptor wins.
+        last = None
+        for index, option in enumerate(words[:-1]):
+            if (
+                option in {"<", "<<", "<<<", "<>"}
+                and _is_redirect(option, {})
+                and _uses_descriptor(option, fd)
+            ):
+                last = index + 1
+        if last in positions and words[last - 1] in {"<", "<>"}:
+            chosen = positions.index(last)
+    if chosen is None:
+        return ""
+    return _literal_pipeline_output(bodies[chosen], dirs)
 
 
 def _sourced_script(builtin: list[str], descriptors: _InputRoutes, cwd: str) -> str:
@@ -8989,9 +9207,14 @@ def _run_text(
         literal: token for token, literal in literals.items() if literal in {"{", "}"}
     }
     items, _index = _parse_list(_separate_control_tokens(tokens), 0, braces, literals)
-    return _run_list(
-        items, dirs, depth, out, literals, persist_dir=persist_dir, bind=bind
-    )
+    split_names = dirs.split_names
+    dirs.split_names = _unquoted_expansion_names(expanded)
+    try:
+        return _run_list(
+            items, dirs, depth, out, literals, persist_dir=persist_dir, bind=bind
+        )
+    finally:
+        dirs.split_names = split_names
 
 
 def _run_list(
@@ -9760,6 +9983,8 @@ def _run_pipeline(
                 )
                 previous += 1
         else:
+            if not commandless:
+                words = _split_fields(tokens, words, literals, stage_dirs)
             if tokens and _is_redirect(tokens[0], literals):
                 # A commandless redirect such as $(< path) still opens a file.
                 words.insert(0, ":")
@@ -9968,6 +10193,10 @@ def _run_simple(
                 script = _descriptor_script(
                     descriptors, _startup_input_fd(shell_args, startup)
                 )
+            if not script and source is not None:
+                script = _process_substitution_script(
+                    words, shell_args, startup, source, dirs
+                )
         if script:
             fork = _child_shell_dirs(dirs, invoked, child_cwd)
             fork.assignments.update(environment)
@@ -10054,6 +10283,26 @@ def _run_simple(
                         persist_dir=False,
                         bind=False,
                     )
+            elif embedded := _embedded_shell_commands(invoked, child_cwd):
+                for command in embedded:
+                    if isinstance(command, str):
+                        _run_text(
+                            command,
+                            _copy_dirs(dirs),
+                            depth + 1,
+                            out,
+                            bind=False,
+                            persist_dir=False,
+                        )
+                    else:
+                        _run_simple(
+                            list(command),
+                            _copy_dirs(dirs),
+                            depth + 1,
+                            out,
+                            persist_dir=False,
+                            bind=False,
+                        )
             elif builtin[:1] in (["source"], ["."]) and invoked[:1] == builtin[:1]:
                 sourced = _sourced_script(builtin, descriptors, cwd)
                 if sourced:
@@ -10713,6 +10962,82 @@ def _script_body(program: str, words: list[str]) -> str:
                 return words[index + 1]
         index += 1
     return ""
+
+
+_STRING_LITERAL = r"""(?P<q>["'])(?P<cmd>(?:\\.|(?!(?P=q))[^\\])*)(?P=q)"""
+_EMBEDDED_SHELL = {
+    "node": re.compile(r"\b(?:execSync|exec)\s*\(\s*" + _STRING_LITERAL),
+    "perl": re.compile(r"(?<![\w$>.])(?:system|exec)\s*\(?\s*" + _STRING_LITERAL),
+    "ruby": re.compile(
+        r"(?<![\w$.])(?:system|exec|IO\.popen|Open3\.capture[23e]?|spawn)"
+        r"\s*\(?\s*" + _STRING_LITERAL
+    ),
+    "php": re.compile(
+        r"(?<![\w$>:])(?:system|exec|shell_exec|passthru|popen|proc_open)\s*\(\s*"
+        + _STRING_LITERAL
+    ),
+    "lua": re.compile(r"\b(?:os\.execute|io\.popen)\s*\(?\s*" + _STRING_LITERAL),
+    "awk": re.compile(r"\bsystem\s*\(\s*" + _STRING_LITERAL.replace("[\"']", '"')),
+}
+_EMBEDDED_BACKTICK = re.compile(r"`(?P<cmd>[^`]*)`")
+_AWK_PROGRAMS = frozenset({"awk", "gawk", "mawk", "nawk"})
+
+
+def _awk_program(words: list[str]) -> str:
+    """Inline awk program text: the first operand unless ``-f`` supplies it."""
+    args = list(command_arguments(words, {"-F", "-v", "-f", "--file", "-e"}))
+    if any(option in {"-f", "--file"} for option, _value in args):
+        return ""
+    for option, value in args:
+        if option in {"-e", "--source"}:
+            return value
+        if not option:
+            return value
+    return ""
+
+
+def _embedded_shell_commands(
+    invoked: list[str], cwd: str
+) -> list[str | tuple[str, ...]]:
+    """Shell commands an inline Python, Node, Perl, Ruby, PHP, Lua, or awk
+    program hands to the system shell as literal text or argv.
+
+    ``python3 -c 'import os; os.system("rm -rf /")'`` and
+    ``perl -e 'system("rm -rf /")'`` run ``rm`` through ``/bin/sh``.
+    """
+    if not invoked:
+        return []
+    program = posixpath.basename(invoked[0]).lower()
+    if _PYTHON.fullmatch(program):
+        for option, value in command_arguments(invoked[1:], {"-c", "-m", "-W", "-X"}):
+            if option == "-c":
+                return list(_python_io(value).shell_commands)
+            if option == "":
+                text = _scope_file(value, cwd)
+                return list(_python_io(text).shell_commands) if text else []
+            if option == "-m":
+                break
+        return []
+    if program in _AWK_PROGRAMS:
+        body, language = _awk_program(invoked[1:]), "awk"
+    else:
+        language = "node" if program == "nodejs" else program
+        body = _script_body(program, invoked[1:]) if language in _EMBEDDED_SHELL else ""
+    if not body:
+        return []
+    if language == "node":
+        body = _without_js_comments(body)
+        if "child_process" not in body and "execSync" not in body:
+            return []
+    commands: list[str | tuple[str, ...]] = [
+        _unescape_lang(match.group("cmd")).replace('\\"', '"').replace("\\'", "'")
+        for match in _EMBEDDED_SHELL[language].finditer(body)
+    ]
+    if language in {"perl", "ruby", "php"}:
+        commands.extend(
+            match.group("cmd") for match in _EMBEDDED_BACKTICK.finditer(body)
+        )
+    return [command for command in commands if command]
 
 
 def _language_reads(program: str, words: list[str]) -> Iterator[str]:
@@ -11566,6 +11891,8 @@ class _PyIo:
     http_clients: dict[str, str] = _field(default_factory=dict)
     requests: dict[str, tuple[str, bool]] = _field(default_factory=dict)
     depth: int = 0
+    # Literal shell text or argv handed to os.system / subprocess.
+    shell_commands: list[str | tuple[str, ...]] = _field(default_factory=list)
 
 
 def _py_resolve(node: ast.expr, state: _PyIo) -> str:
@@ -12036,8 +12363,10 @@ def _note_subprocess(call: ast.Call, state: _PyIo) -> None:
     arg = _call_arg_expr(call, 0, {"args", "command", "cmd"})
     text = _const_str(arg, state.strings)
     if text is not None:
+        state.shell_commands.append(text)
         _record_shell_words(text, state)
     elif (words := _python_argv(arg, state)) is not None:
+        state.shell_commands.append(words)
         _record_shell_words(words, state)
 
 

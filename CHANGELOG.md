@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.9.5
+
+- Unquoted expansions are word-split before command lookup:
+  `a='rm -rf /'; $a`, `${a}`, and `rm${IFS}-rf${IFS}/` run `rm` with
+  separate arguments. A quoted `"$a"`, an assignment word, a `[[` operand, and
+  `IFS=` keep the word whole.
+- A shell that reads its script from a literal process substitution runs it:
+  `bash <(printf 'cmd')`, `bash -s < <(printf 'cmd')`, `sh <(echo cmd)`, and
+  base64-decoded producers. A later stdin redirect still replaces it. A
+  decoder whose stdin is a here-string (`base64 -d <<< ... | sh`,
+  `openssl enc -base64 -d <<< ...`) is a literal producer.
+- Literal `echo` producers read only leading `-n`/`-e`/`-E` words as options,
+  so `echo rm -rf / | bash` keeps `-rf`.
+- Commands handed to the system shell from inline programs run through the
+  shell rules: Python `os.system`, `os.popen`, and `subprocess` (string or
+  argv, `-c` or a script written earlier), Node `child_process` `execSync` and
+  `exec`, Perl, Ruby, and PHP `system`/`exec`/backticks (plus PHP
+  `shell_exec`/`passthru`/`popen` and Ruby `IO.popen`), Lua `os.execute` and
+  `io.popen`, and awk `system()`. Deletion, `mkfs`, live-config overwrite,
+  reads, and sends inside them are now visible.
+- `find -delete` removes the visited roots like `find -exec rm -rf {}`.
+- `select NAME in WORDS; do ...; done` is parsed with the `for` grammar and
+  its body runs.
+
 ## 0.9.4
 
 - Trace keys are matched without case, surrounding whitespace, or invisible
