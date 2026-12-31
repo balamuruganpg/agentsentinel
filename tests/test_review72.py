@@ -221,7 +221,7 @@ def test_no_brace_expansion_inside_parameter_expansion(
         ),
         pytest.param(
             "arr[1]=X{2,3}; echo ${arr[1]}",
-            [["arr[1]=X{2,3}"], ["echo", "${arr[1]}"]],
+            [["arr[1]=X{2,3}"], ["echo", "X{2,3}"]],
             id="subscript",
         ),
         pytest.param(

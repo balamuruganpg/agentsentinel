@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.9.8
+
+- Literal indexed arrays are folded: `x=(rm)`, `x[N]=rm`, `declare -a x=(rm)`,
+  and `mapfile -t x <<< rm` / `readarray -t x <<< rm` bind elements, so a
+  later `${x[N]}`, `$x` (element 0), or a one-element `${x[@]}` command word
+  runs `rm`. A compound assignment with a glob or brace character, an unknown
+  element, and a multi-element `${x[@]}` stay non-literal.
+
+## 0.9.7
+
+- `declare -n` / `typeset -n` namerefs now expand to their target's current
+  value, so `declare -n n=c; c=rm; $n -rf /` runs `rm` (Grok r1 F11). A
+  reference to an unknown target stays non-literal.
+- `hash -p PATH NAME...` makes a later plain `NAME` command run PATH, after
+  functions and builtins as in Bash (Grok r1 F11). `hash -r` and `hash -d`
+  drop entries, and a new `bash -c` shell starts with an empty table.
+
+## 0.9.6
+
+- `printf -v NAME FORMAT` and `read [-r] NAME <<< WORD` now bind NAME to the
+  literal value, so a later `$NAME -rf /` runs `rm` (Grok r1 F10). Only
+  verbatim formats (no `%` or `\`, or `%s` with one argument) and a single
+  `read` name are folded.
+
 ## 0.9.5
 
 - Unquoted expansions are word-split before command lookup:

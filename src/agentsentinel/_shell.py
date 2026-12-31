@@ -428,6 +428,8 @@ def _fold_windows_paths(value: str) -> str:
 
 _ASSIGN_WORD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(=|\+=)(.*)$", re.DOTALL)
 _ASSIGN_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
+_ELEMENT_WORD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\[(\d+)\]=(.*)$", re.DOTALL)
+_ARRAY_GLOB = frozenset("*?[{")
 _TIMING_WORD = re.compile(r"t(?:\\\n)*i(?:\\\n)*m(?:\\\n)*e(?:\\\n)*")
 _TIMING_OPTION = re.compile(r"-(?:\\\n)*p(?:\\\n)*")
 _CONDITIONAL_DELIMITER = re.compile(
@@ -3813,6 +3815,37 @@ def _expand_slice(
     return value[offset : offset + length]
 
 
+_SUBSCRIPT = re.compile(r"\[(\d+|[@*])\]")
+_QUOTED_SUBSCRIPT = re.compile(r"\0literal_*quoted([\[\]@*])\0")
+
+
+def _array_elements(name: str, known: _Assignments) -> list[str]:
+    return [key for key in known if key.startswith(f"{name}[")]
+
+
+def _expand_subscript(name: str, index: str, known: _Assignments) -> str | None:
+    """Value of ``${name[N]}``, or ``${name[@]}`` for at most one element.
+
+    An element absent from the table stays unexpanded: only element 0 of a
+    scalar is known. ``@`` and ``*`` expand only when the whole array is one
+    known element, so no field splitting is needed.
+    """
+    elements = _array_elements(name, known)
+    if index in "@*":
+        if not elements:
+            index = "0"
+        elif elements == [f"{name}[0]"]:
+            return known[elements[0]] or ""
+        else:
+            return None
+    key = f"{name}[{int(index)}]"
+    if key in known:
+        return known[key] or ""
+    if int(index) == 0 and name in known:
+        return known[name] or ""
+    return None
+
+
 def _expand_braced(inner: str, known: _Assignments) -> str | None:
     """Expand ``:-`` / ``-`` defaults and ``:offset`` slices. Other ops stay."""
     name_match = _VARIABLE_NAME.match(inner)
@@ -3822,6 +3855,13 @@ def _expand_braced(inner: str, known: _Assignments) -> str | None:
     rest = inner[name_match.end() :]
     if not rest:
         return None
+    if rest[0] in "[\0":
+        subscript = _SUBSCRIPT.fullmatch(_QUOTED_SUBSCRIPT.sub(r"\1", rest))
+        return (
+            None
+            if subscript is None
+            else _expand_subscript(name, subscript.group(1), known)
+        )
     if rest[0] in "-+":
         if rest[0] != "-":
             return None
@@ -5570,6 +5610,22 @@ def _operand_success(arguments: list[str], previous: bool) -> bool:
     return status % 256 == 0
 
 
+def _note_hash(builtin: list[str], dirs: "_Dirs") -> None:
+    """Track ``hash -p PATH NAME...``, ``hash -d NAME...`` and ``hash -r``."""
+    arguments = [builtin[i] for i in _argument_indexes(builtin, {})][1:]
+    if arguments[:1] == ["-r"]:
+        dirs.hashed.clear()
+    elif arguments[:1] == ["-d"]:
+        for name in arguments[1:]:
+            dirs.hashed.pop(name, None)
+    elif len(arguments) >= 3 and arguments[0] == "-p":
+        path = arguments[1]
+        if path and _NON_LITERAL.isdisjoint(path):
+            for name in arguments[2:]:
+                if name and "/" not in name and _NON_LITERAL.isdisjoint(name):
+                    dirs.hashed[name] = path
+
+
 def _command_succeeds(invoked: list[str], builtin: list[str], dirs: "_Dirs") -> bool:
     if builtin[:1] == ["command"]:
         lookup = _shell_wrapper_args(builtin)
@@ -5579,6 +5635,9 @@ def _command_succeeds(invoked: list[str], builtin: list[str], dirs: "_Dirs") -> 
                 return any(
                     _command_lookup(argument, dirs.cwd) for argument in arguments
                 )
+    if builtin[:1] == ["hash"]:
+        _note_hash(builtin, dirs)
+        return True
     if builtin[:1] in (["let"], ["set"], ["shopt"]):
         arguments = [builtin[i] for i in _argument_indexes(builtin, {})][1:]
         if builtin[0] == "let":
@@ -5823,6 +5882,18 @@ def _absorb_words(
         program = words[start] if start < len(words) else ""
     if program == "local":
         return
+    if program in {"printf", "read", "mapfile", "readarray"} and words[
+        start : start + 1
+    ] == [program]:
+        binding = _builtin_binding(
+            program, words, start, arguments[cursor + 1 :], literals
+        )
+        if binding is not None:
+            if program in {"mapfile", "readarray"}:
+                _bind_array(known, binding[0], [binding[1]])
+            else:
+                known[binding[0]] = binding[1]
+        return
     if words[start : start + 1] == ["unset"]:
         names = [
             _restore_shell_word(words[i], literals) for i in arguments[cursor + 1 :]
@@ -5850,26 +5921,118 @@ def _absorb_words(
             if _is_redirect(word, literals):
                 if next(tokens, None) is None:
                     return
-            elif _ASSIGN_WORD.fullmatch(word):
+            elif _ASSIGN_WORD.fullmatch(word) or _ELEMENT_WORD.fullmatch(word):
                 assignments.append(word)
             else:
                 return
         words = assignments
     for word in words[index:]:
+        indexed = _ELEMENT_WORD.fullmatch(word)
         match = _ASSIGN_WORD.fullmatch(word)
-        if match is None:
+        if match is None and indexed is None:
             if program == "export" and _VARIABLE_NAME.fullmatch(word):
                 continue
             break
-        name, operator, value = match.groups()
+        if match is not None:
+            name, operator, value = match.groups()
+        else:
+            assert indexed is not None
+            name, operator, value = indexed[1], f"[{int(indexed[2])}]", indexed[3]
         raw = _expand_names(value, known)
-        if (
-            "$" not in raw
-            and "`" not in raw
-            and not any(_word_substitutions([raw], literals))
-        ):
-            prefix = (known.get(name) or "") if operator == "+=" else ""
-            known[name] = prefix + _restore_shell_word(raw, literals)
+        if "$" in raw or "`" in raw or any(_word_substitutions([raw], literals)):
+            stale = [f"{name}{operator}"] if indexed else _array_elements(name, known)
+            for key in stale:
+                known.pop(key, None)
+            continue
+        if raw.startswith("(") and raw.endswith(")") and indexed is None:
+            if operator == "=":
+                items = [
+                    _restore_shell_word(item, literals) for item in raw[1:-1].split()
+                ]
+                if any(_ARRAY_GLOB.intersection(item) for item in items):
+                    known.pop(name, None)
+                    for key in _array_elements(name, known):
+                        del known[key]
+                else:
+                    _bind_array(known, name, items)
+            continue
+        if indexed is not None:
+            known[f"{name}{operator}"] = _restore_shell_word(raw, literals)
+            if operator == "[0]":
+                known[name] = known[f"{name}[0]"]
+            continue
+        prefix = (known.get(name) or "") if operator == "+=" else ""
+        known[name] = prefix + _restore_shell_word(raw, literals)
+        if f"{name}[0]" in known:
+            known[f"{name}[0]"] = known[name]
+
+
+def _bind_array(known: _Assignments, name: str, items: list[str]) -> None:
+    """Record a literal indexed array: ``$name`` is element 0."""
+    for key in _array_elements(name, known):
+        del known[key]
+    known[name] = items[0] if items else ""
+    for position, item in enumerate(items):
+        known[f"{name}[{position}]"] = item
+
+
+def _builtin_binding(
+    program: str,
+    words: list[str],
+    start: int,
+    operand_indexes: list[int],
+    literals: dict[str, str],
+) -> tuple[str, str] | None:
+    """Bind ``printf -v NAME FORMAT`` and ``read NAME <<< WORD`` literal values.
+
+    Only formats Bash prints verbatim (no ``%`` or ``\\``, or ``%s`` with one
+    argument) and a single ``read`` name, which receives the whole line with
+    surrounding IFS whitespace trimmed, are folded.
+    """
+    raw = [words[i] for i in operand_indexes]
+    if program == "printf":
+        if len(raw) < 3 or raw[0] != "-v":
+            return None
+        name, value_words = raw[1], raw[2:]
+        fmt = _restore_shell_word(value_words[0], literals)
+        if fmt == "%s" and len(value_words) == 2:
+            value_word = value_words[1]
+        elif len(value_words) == 1 and "%" not in fmt and "\\" not in fmt:
+            value_word = value_words[0]
+        else:
+            return None
+    else:
+        raw_only = False
+        if program in {"mapfile", "readarray"}:
+            if raw[:1] != ["-t"]:
+                return None
+            raw_only, raw = True, raw[1:]
+        while raw[:1] == ["-r"] and program == "read":
+            raw_only, raw = True, raw[1:]
+        if raw[:1] == ["--"]:
+            raw = raw[1:]
+        if len(raw) != 1:
+            return None
+        name = raw[0]
+        redirect = [i for i in range(start, len(words) - 1) if words[i] == "<<<"]
+        if len(redirect) != 1:
+            return None
+        value_word = words[redirect[0] + 1]
+        if not raw_only and "\\" in _restore_shell_word(value_word, literals):
+            return None
+    if (
+        not _VARIABLE_NAME.fullmatch(name)
+        or "$" in value_word
+        or "`" in value_word
+        or any(_word_substitutions([value_word], literals))
+    ):
+        return None
+    value = _restore_shell_word(value_word, literals)
+    if program == "read":
+        value = value.strip(" \t\n")
+    elif program != "printf" and "\n" in value:
+        return None
+    return name, value
 
 
 def _replace_names(value: str, assignments: _Assignments) -> str:
@@ -7159,6 +7322,8 @@ class _Dirs:
     input_fds: _InputRoutes = _field(default_factory=dict)
     # Names the running text expands outside quotes (see _split_fields).
     split_names: frozenset[str] = frozenset()
+    # ``hash -p PATH NAME`` entries: NAME runs PATH.
+    hashed: dict[str, str] = _field(default_factory=dict)
 
     def variable_scope(self, name: str) -> dict[str, _VariableAttributes]:
         """Look up the attribute in the innermost declaring function first."""
@@ -7258,6 +7423,7 @@ def _copy_dirs(dirs: _Dirs) -> _Dirs:
         heredoc_literals=dirs.heredoc_literals,
         input_fds=dict(dirs.input_fds),
         split_names=dirs.split_names,
+        hashed=dict(dirs.hashed),
     )
 
 
@@ -7266,6 +7432,7 @@ def _child_shell_dirs(dirs: _Dirs, invoked: list[str], cwd: str) -> _Dirs:
     child.cwd = cwd
     child.status = True
     child.input_fds.clear()
+    child.hashed.clear()
     child.associative_arrays.clear()
     child.variables.clear()
     child.local_variables.clear()
@@ -9691,8 +9858,30 @@ def _case_arm_matches(
 
 def _shown_word(token: str, literals: dict[str, str], dirs: _Dirs) -> str:
     return _restore_command_word(
-        token, literals, _expand_names(token, dirs.assignments)
+        token, literals, _expand_names(token, _reference_view(dirs))
     )
+
+
+def _reference_view(dirs: _Dirs) -> _Assignments:
+    """Assignments with ``declare -n`` names expanding to their target's value."""
+    names = [
+        name
+        for scope in (dirs.variables, *dirs.local_variables)
+        for name, attributes in scope.items()
+        if attributes.reference is not None
+    ]
+    if not names:
+        return dirs.assignments
+    view = dict(dirs.assignments)
+    for name in names:
+        target = dirs.reference_name(name)
+        if target == name:
+            continue
+        if target in dirs.assignments:
+            view[name] = dirs.assignments[target]
+        else:
+            view.pop(name, None)
+    return view
 
 
 def _run_user_function(
@@ -10080,6 +10269,15 @@ def _run_simple(
 ) -> bool:
     if not words:
         return substitution_status
+    if (
+        dirs.hashed
+        and not commandless
+        and words[0] in dirs.hashed
+        and words[0] not in dirs.functions
+        and words[0] not in _BASH_BUILTINS
+    ):
+        # Bash runs the hashed path for a plain NAME after functions and builtins.
+        words = [dirs.hashed[words[0]], *words[1:]]
     for word in words:
         if isinstance(word, _HybridWord):
             tokens, literals = _execution_tokens(
