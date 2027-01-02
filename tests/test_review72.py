@@ -187,12 +187,12 @@ def test_case_alternatives_expand_left_to_right_and_stop_at_a_match() -> None:
         pytest.param("printf ${u-X{2,3}}", [["printf", "X{2,3}"]], id="default"),
         pytest.param(
             "u=1; printf ${u:+X{2,3}}",
-            [["u=1"], ["printf", "${u:+X{2,3}}"]],
+            [["u=1"], ["printf", "X{2,3}"]],
             id="alternate-one-word",
         ),
         pytest.param(
             "b=v; printf ${b/v/X{2,3}}",
-            [["b=v"], ["printf", "${b/v/X{2,3}}"]],
+            [["b=v"], ["printf", "X{2,3}"]],
             id="substitution-one-word",
         ),
         pytest.param(

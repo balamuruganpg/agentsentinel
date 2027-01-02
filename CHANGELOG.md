@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.9
+
+- More `${...}` operators fold to the literal Bash 5.2 prints, so a command
+  word built with them runs its program: case conversion (`${x,,}`, `${x^}`,
+  `${x~~}`, optional pattern, and `${x@U}`/`${x@u}`/`${x@L}`), prefix and
+  suffix removal (`${x#p}`, `##`, `%`, `%%`), replacement (`${x/p/r}`, `//`,
+  `/#`, `/%`, with `&` as the match), alternatives (`${x:+w}`, `${x+w}`),
+  assign-defaults (`${x:=w}`, `${x=w}`), and indirection (`${!y}`). So
+  `x=RM; ${x,,} -rf /` and `: ${x:=rm}; $x -rf /` run `rm`.
+- Patterns support `*`, `?`, `[...]`, and quoted or escaped literals. An
+  expansion, an extglob group, a POSIX class, or a leading `~` in a pattern
+  leaves the word unexpanded. A name absent from the trace stays unexpanded,
+  except for `:+`/`+`, where the word is used.
+- These operators, and the existing `${x:-w}`/`${x-w}` defaults, now also
+  expand inside double quotes (`"${x:-rm}" -rf /`). A glob character's
+  quoting inside `"${...}"` reads as Bash does: `"${x%*}"` is a pattern and
+  `"${x%"*"}"` is literal.
+
 ## 0.9.8
 
 - Literal indexed arrays are folded: `x=(rm)`, `x[N]=rm`, `declare -a x=(rm)`,

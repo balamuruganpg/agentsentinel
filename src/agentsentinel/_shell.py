@@ -2308,7 +2308,12 @@ def _heredoc_simple(
     if function:
         _keep_input_routes(dirs, builtin, redirects, function=True)
         ok = _run_user_function(
-            words[0], dirs, plan.depth, [], call_redirects=redirects
+            words[0],
+            dirs,
+            plan.depth,
+            [],
+            call_redirects=redirects,
+            arguments=_positional_words(words),
         )
         return index, ok, [], False
     actions: list[_HeredocAction] = []
@@ -3846,13 +3851,392 @@ def _expand_subscript(name: str, index: str, known: _Assignments) -> str | None:
     return None
 
 
-def _expand_braced(inner: str, known: _Assignments) -> str | None:
-    """Expand ``:-`` / ``-`` defaults and ``:offset`` slices. Other ops stay."""
+def _expand_alternative(
+    name: str, word: str, known: _Assignments, *, colon: bool
+) -> str:
+    """Value of ``${name:+word}`` or ``${name+word}``.
+
+    A name absent from the table may be set by the caller's environment, so
+    the word is used, as ``_parameter_branch_runs`` assumes for the branch.
+    """
+    if name in known:
+        binding = known[name]
+        if binding is None or (colon and not binding):
+            return ""
+    return _expand_names(word, known)
+
+
+# Quoted glob characters reach a pattern as ``\0literal...quoted<c>\0``.
+_QUOTED_CHAR = re.compile(r"\0literal_*quoted(.)\0", re.DOTALL)
+# ``&``, ``=``, and ``#`` are entries 3, 1, and 10 of the characters that
+# ``_protect_shell_literals`` hides; ``#`` is hidden even unquoted in ``${}``.
+_QUOTED_AMPERSAND = re.compile(r"\0literal_*3\0")
+_HASH_MARKER = re.compile(r"\0literal_*10\0")
+_OPERATOR_MARKER = re.compile(r"\0literal_*(?:quoted([-+@,~])|(1)|(10))\0")
+_BANG_MARKER = re.compile(r"\0literal_*bang\0")
+# The lexer hides the brace of a ``${`` inside double quotes. It then marks
+# the glob characters in the operand as quoted, and the quotes nested in the
+# operand as closing it, so the quoting of a pattern reads inverted.
+_QUOTED_PARAMETER = re.compile(r"\$\0literal_*quoted\{\0")
+_IN_DOUBLE_QUOTES = "\0in_double_quotes\0"
+_GLOB_SPECIALS = "*?[]"
+_GLOB_WORK_LIMIT = 200_000
+
+_GlobToken = Callable[[str], bool] | None
+
+
+def _glob_bracket(pattern: str, index: int) -> tuple[_GlobToken, int] | None:
+    """A ``[...]`` expression at ``index``: its one-character test and end."""
+    index += 1
+    negate = pattern[index : index + 1] in ("!", "^")
+    index += negate
+    ranges: list[tuple[str, str]] = []
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "]" and ranges:
+
+            def test(c: str) -> bool:
+                return any(low <= c <= high for low, high in ranges) != negate
+
+            return test, index + 1
+        if char in "\\'\"\0$`" or pattern.startswith(("[:", "[=", "[."), index):
+            return None
+        high = pattern[index + 2 : index + 3]
+        if pattern[index + 1 : index + 2] == "-" and high not in ("", "]"):
+            ranges.append((char, high))
+            index += 3
+        else:
+            ranges.append((char, char))
+            index += 1
+    return None
+
+
+def _requote_double_quoted_pattern(pattern: str) -> str:
+    """Undo the lexer's inverted quoting of a pattern inside ``"${...}"``.
+
+    A marked glob character was bare in the operand, so it is a pattern
+    character again. A bare one sat between nested quotes, so it is escaped.
+    """
+    parts: list[str] = []
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        marker = _QUOTED_CHAR.match(pattern, index)
+        if marker is not None:
+            parts.append(marker[1])
+            index = marker.end()
+            continue
+        if char == "\\":
+            parts.append(pattern[index : index + 2])
+            index += 2
+            continue
+        parts.append("\\" + char if char in _GLOB_SPECIALS else char)
+        index += 1
+    return "".join(parts)
+
+
+def _glob_tokens(pattern: str, *, quoted: bool = False) -> list[_GlobToken] | None:
+    """A Bash pattern as tokens: None for ``*``, else a one-character test.
+
+    Quoted and escaped characters are literal. ``quoted`` says the expansion
+    sat inside double quotes. Expansions, extglob groups, tilde, POSIX
+    classes, and an unclosed ``[`` are not modelled (None).
+    """
+    tokens: list[_GlobToken] = []
+    quote = ""
+    index = 0
+    if pattern.startswith("~"):
+        return None
+    if quoted:
+        pattern = _requote_double_quoted_pattern(pattern)
+    while index < len(pattern):
+        char = pattern[index]
+        literal: str | None = None
+        if char == "\0":
+            if marker := _QUOTED_CHAR.match(pattern, index):
+                literal = marker[1]
+            elif marker := _HASH_MARKER.match(pattern, index):
+                literal = "#"
+            else:
+                return None
+            index = marker.end() - 1
+        elif quote == "'":
+            if char == "'":
+                quote = ""
+            else:
+                literal = char
+        elif char in "$`":
+            return None
+        elif char == quote:
+            quote = ""
+        elif char == "\\":
+            if index + 1 == len(pattern):
+                return None
+            index += 1
+            literal = pattern[index]
+            if marker := _QUOTED_CHAR.match(pattern, index):
+                literal = marker[1]
+                index = marker.end() - 1
+            elif literal == "\0":
+                return None
+            elif quote and literal not in '"\\$`':
+                tokens.append("\\".__eq__)
+        elif quote:
+            literal = char
+        elif char in "'\"":
+            quote = char
+        elif char in "()|":
+            return None
+        elif char == "*":
+            if not tokens or tokens[-1] is not None:
+                tokens.append(None)
+        elif char == "?":
+            tokens.append(lambda c: True)
+        elif char == "[":
+            bracket = _glob_bracket(pattern, index)
+            if bracket is None:
+                return None
+            tokens.append(bracket[0])
+            index = bracket[1]
+            continue
+        else:
+            literal = char
+        if literal is not None:
+            tokens.append(literal.__eq__)
+        index += 1
+    return None if quote else tokens
+
+
+def _glob_prefix_lengths(tokens: list[_GlobToken], text: str) -> list[int]:
+    """Lengths of the prefixes of ``text`` that the whole pattern matches."""
+    positions = {0}
+    for token in tokens:
+        if not positions:
+            break
+        if token is None:
+            positions = set(range(min(positions), len(text) + 1))
+        else:
+            positions = {
+                offset + 1
+                for offset in positions
+                if offset < len(text) and token(text[offset])
+            }
+    return sorted(positions)
+
+
+def _glob_suffix_lengths(tokens: list[_GlobToken], text: str) -> list[int]:
+    return _glob_prefix_lengths(tokens[::-1], text[::-1])
+
+
+def _pattern_fits(tokens: list[_GlobToken], text: str, scans: int = 1) -> bool:
+    return (len(text) + 1) * (len(tokens) + 1) * scans <= _GLOB_WORK_LIMIT
+
+
+def _unmark_operator(text: str, count: int) -> str:
+    """Restore lexer markers in the first ``count`` operator characters.
+
+    ``#`` is always hidden, and ``=``, ``-``, ``+``, ``@``, ``,``, and ``~``
+    can be inside double quotes. A quoted ``#`` right after a ``#`` operator
+    reads as ``##``.
+    """
+    head = ""
+    while len(head) < count and text:
+        marker = _OPERATOR_MARKER.match(text)
+        if marker is None and text[0] == "\0":
+            break
+        if marker is None:
+            head, text = head + text[0], text[1:]
+        else:
+            head += marker[1] or ("=" if marker[2] else "#")
+            text = text[marker.end() :]
+    return head + text
+
+
+def _expand_removal(value: str, operator: str, quoted: bool) -> str | None:
+    """Value of ``${name#p}``, ``##``, ``%``, or ``%%`` for a literal value."""
+    longest = operator[1:2] == operator[0]
+    tokens = _glob_tokens(operator[1 + longest :], quoted=quoted)
+    if tokens is None or not _pattern_fits(tokens, value):
+        return None
+    if operator[0] == "#":
+        lengths = _glob_prefix_lengths(tokens, value)
+        return value[lengths[-1 if longest else 0] :] if lengths else value
+    lengths = _glob_suffix_lengths(tokens, value)
+    return value[: len(value) - lengths[-1 if longest else 0]] if lengths else value
+
+
+def _split_replacement(spec: str) -> tuple[str, str | None]:
+    """Split ``pattern/replacement`` at the first unquoted, unescaped slash."""
+    quote = ""
+    index = 0
+    while index < len(spec):
+        char = spec[index]
+        if char == "\\" and quote != "'":
+            index += 2
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char == "/":
+            return spec[:index], spec[index + 1 :]
+        index += 1
+    return spec, None
+
+
+def _expand_replacement(
+    value: str, spec: str, known: _Assignments, quoted: bool
+) -> str | None:
+    """Value of ``${name/p/r}``, ``//``, ``/#``, or ``/%`` for a literal value.
+
+    An unquoted ``&`` in the replacement is the matched text, as with Bash
+    5.2's default ``patsub_replacement``. A replacement that mixes ``&`` with
+    quotes, escapes, or expansions is not modelled.
+    """
+    mode = spec[:1] if spec[:1] in ("/", "#", "%") else ""
+    pattern, replacement = _split_replacement(spec[len(mode) :])
+    tokens = _glob_tokens(pattern, quoted=quoted)
+    if tokens is None:
+        return None
+    if not tokens and mode in ("", "/"):
+        return value
+    replacement = _expand_names(replacement or "", known)
+    if _QUOTED_AMPERSAND.search(replacement) or (
+        "&" in replacement and any(char in replacement for char in "'\"\\$`\0")
+    ):
+        return None
+
+    def substitute(matched: str) -> str:
+        return replacement.replace("&", matched)
+
+    if mode == "#":
+        if not _pattern_fits(tokens, value):
+            return None
+        lengths = _glob_prefix_lengths(tokens, value)
+        if not lengths:
+            return value
+        return substitute(value[: lengths[-1]]) + value[lengths[-1] :]
+    if mode == "%":
+        if not _pattern_fits(tokens, value):
+            return None
+        lengths = _glob_suffix_lengths(tokens, value)
+        if not lengths:
+            return value
+        cut = len(value) - lengths[-1]
+        return value[:cut] + substitute(value[cut:])
+    if not value:
+        # Only a pattern that matches the empty string replaces in "".
+        return substitute("") if _glob_prefix_lengths(tokens, "") else ""
+    if not _pattern_fits(tokens, value, len(value) + 1):
+        return None
+    parts: list[str] = []
+    start = 0
+    while start < len(value):
+        matched = _glob_prefix_lengths(tokens, value[start:])[-1:]
+        if matched and matched[0]:
+            parts.append(substitute(value[start : start + matched[0]]))
+            start += matched[0]
+            if mode != "/":
+                break
+        else:
+            parts.append(value[start])
+            start += 1
+    parts.append(value[start:])
+    return "".join(parts)
+
+
+def _convert_case(value: str, operator: str, quoted: bool) -> str | None:
+    """Value of ``${name^p}``, ``^^``, ``,``, ``,,``, ``~``, or ``~~``.
+
+    An omitted pattern matches every character. A conversion that would
+    change a character's length is skipped.
+    """
+    every = operator[1:2] == operator[0]
+    pattern = operator[1 + every :]
+    tokens = _glob_tokens(pattern, quoted=quoted) if pattern else []
+    if tokens is None:
+        return None
+    convert = {"^": str.upper, ",": str.lower, "~": str.swapcase}[operator[0]]
+    characters = list(value)
+    for position, char in enumerate(characters if every else characters[:1]):
+        if tokens and 1 not in _glob_prefix_lengths(tokens, char):
+            continue
+        converted = convert(char)
+        if len(converted) == 1:
+            characters[position] = converted
+    return "".join(characters)
+
+
+_PARAMETER_TRANSFORMS: dict[str, Callable[[str], str]] = {
+    "@U": str.upper,
+    "@L": str.lower,
+    "@u": lambda value: value[:1].upper() + value[1:],
+}
+
+
+def _literal_parameter(name: str, known: _Assignments) -> str | None:
+    """A name's literal value, ``""`` when unset, or None when unknown."""
+    if name not in known:
+        return None
+    return known[name] or ""
+
+
+def _expand_value_operator(
+    name: str, rest: str, known: _Assignments, quoted: bool
+) -> str | None:
+    """Case conversion, ``@U``/``@u``/``@L``, removal, and replacement."""
+    value = _literal_parameter(name, known)
+    if value is None:
+        return None
+    if rest[0] in "^,~":
+        return _convert_case(value, rest, quoted)
+    if rest[0] in "#%":
+        return _expand_removal(value, rest, quoted)
+    if rest[0] == "/":
+        return _expand_replacement(value, rest[1:], known, quoted)
+    transform = _PARAMETER_TRANSFORMS.get(rest)
+    return None if transform is None else transform(value)
+
+
+def _expand_indirect(rest: str, known: _Assignments, quoted: bool) -> str | None:
+    """Value of ``${!name}``, where ``name`` holds a literal variable name.
+
+    ``${!prefix*}``, ``${!name[@]}``, and a quoted marker are other forms and
+    stay. An operator after the name applies to the target's value.
+    """
+    name_match = _VARIABLE_NAME.match(rest)
+    if name_match is None:
+        return None
+    tail = _unmark_operator(rest[name_match.end() :], 3)
+    if tail[:1] in ("[", "@", "*", "\0"):
+        return None
+    target = known.get(name_match.group(0))
+    if target is None or not _VARIABLE_NAME.fullmatch(target):
+        return None
+    if not tail:
+        return _literal_parameter(target, known)
+    return _expand_braced(target + tail, known, quoted=quoted)
+
+
+def _expand_braced(
+    inner: str, known: _Assignments, *, quoted: bool = False
+) -> str | None:
+    """Expand the ``${...}`` operators whose result is literal. Others stay.
+
+    Defaults, alternatives, assign-defaults, slices, subscripts, case
+    conversion, ``#``/``%`` removal, ``/`` replacement, and ``${!name}``.
+    ``quoted`` says a lexed expansion sat inside double quotes.
+    """
+    if bang := _BANG_MARKER.match(inner):
+        inner = "!" + inner[bang.end() :]
+    if inner.startswith("!"):
+        return _expand_indirect(inner[1:], known, quoted)
     name_match = _VARIABLE_NAME.match(inner)
     if name_match is None:
         return None
     name = name_match.group(0)
-    rest = inner[name_match.end() :]
+    rest = _unmark_operator(inner[name_match.end() :], 3)
     if not rest:
         return None
     if rest[0] in "[\0":
@@ -3862,14 +4246,18 @@ def _expand_braced(inner: str, known: _Assignments) -> str | None:
             if subscript is None
             else _expand_subscript(name, subscript.group(1), known)
         )
-    if rest[0] in "-+":
-        if rest[0] != "-":
-            return None
+    if rest[0] in "-=":
         return _expand_default(name, rest[1:], known, colon=False)
-    if rest.startswith((":+", ":=", ":?")):
+    if rest[0] == "+":
+        return _expand_alternative(name, rest[1:], known, colon=False)
+    if rest.startswith(":?"):
         return None
-    if rest.startswith(":-"):
+    if rest.startswith((":-", ":=")):
         return _expand_default(name, rest[2:], known, colon=True)
+    if rest.startswith(":+"):
+        return _expand_alternative(name, rest[2:], known, colon=True)
+    if rest[0] in "^,~#%/@":
+        return _expand_value_operator(name, rest, known, quoted)
     if not rest.startswith(":"):
         return None
     spec = rest[1:].replace(" ", "")
@@ -3880,7 +4268,7 @@ def _expand_braced(inner: str, known: _Assignments) -> str | None:
 
 
 def _expand_parameter_operators(value: str, known: _Assignments) -> str:
-    """Replace ``${name:-word}`` and ``${name:offset}`` outside single quotes."""
+    """Replace the ``${...}`` forms ``_expand_braced`` folds, outside single quotes."""
     if "${" not in value:
         return value
     parts: list[str] = []
@@ -3911,16 +4299,22 @@ def _expand_parameter_operators(value: str, known: _Assignments) -> str:
             index += 1
             continue
         if value.startswith("${", index):
-            end = _parameter_end(value, index + 2, '"' if double else "")
+            inner = index + 2
+            quoted = value.startswith(_IN_DOUBLE_QUOTES, inner)
+            inner += len(_IN_DOUBLE_QUOTES) if quoted else 0
+            end = _parameter_end(value, inner, '"' if double else "")
             if end is not None:
-                expanded = _expand_braced(value[index + 2 : end - 1], known)
+                expanded = _expand_braced(value[inner : end - 1], known, quoted=quoted)
                 if expanded is not None:
                     parts.append(expanded)
                     index = end
                     continue
+            parts.append("${")
+            index = inner
+            continue
         parts.append(char)
         index += 1
-    return "".join(parts)
+    return "".join(parts).replace(_IN_DOUBLE_QUOTES, "")
 
 
 # group_braces hides { and } inside quotes so a group delimiter stays a token.
@@ -3932,6 +4326,7 @@ _QUOTED_BRACE = re.compile(r"\0literal_*quoted([{}])\0")
 def _expand_names(value: str, known: _Assignments) -> str:
     if "$" not in value:
         return value
+    value = _QUOTED_PARAMETER.sub(lambda _: "${" + _IN_DOUBLE_QUOTES, value)
     value = _expand_parameter_operators(_QUOTED_BRACE.sub(r"\1", value), known)
     if not known or "$" not in value:
         return value
@@ -3949,6 +4344,107 @@ _IFS_REFERENCE = re.compile(r"\$\{IFS\}|\$IFS(?![A-Za-z0-9_])")
 _WHOLE_NAME = re.compile(
     r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))\Z"
 )
+# ``$N`` and ``${N}`` in a lexed word, where lexing hides the braces of
+# ``"${N}"``. ``$$`` matches first, so ``$$1`` stays the PID and then ``1``.
+_POSITIONAL_REFERENCE = re.compile(
+    r"\$\$|\$(?:\{|\0literal_*quoted\{\0)([0-9]+)(?:\}|\0literal_*quoted\}\0)"
+    r"|\$([0-9])"
+)
+# A lexed word that is one ``$N``, ``$@`` or ``$*``. Lexing hides a quoted ``*``.
+_WHOLE_POSITIONAL = re.compile(
+    r"\$(?:(?:\{|\0literal_*quoted\{\0)([0-9]+|[@*]|\0literal_*quoted\*\0)"
+    r"(?:\}|\0literal_*quoted\}\0)|([0-9@*]|\0literal_*quoted\*\0))\Z"
+)
+_POSITIONAL_NAME = re.compile(r"\$(?:\{([0-9]+|[@*])\}|([0-9@*]))")
+
+
+def _positional_word(word: str) -> str:
+    """A bound argument. A quoted redirect operator stays an argument."""
+    text = str(word)
+    return _LiteralRedirect(text) if _is_redirect(text, {}) else text
+
+
+def _positional_words(words: list[str]) -> list[str]:
+    """The arguments of a command, as ``$1``... for a function it calls."""
+    return [_positional_word(words[i]) for i in list(_argument_indexes(words, {}))[1:]]
+
+
+def _positional_value(number: int, dirs: "_Dirs") -> str | None:
+    """``$N``, or None when unknown.
+
+    An unknown word can expand to any number of fields, so it hides the
+    position of every later parameter.
+    """
+    if number == 0:
+        return dirs.arg_zero
+    values = dirs.positional
+    if values is None:
+        return None
+    known = next(
+        (i for i, value in enumerate(values) if not _NON_LITERAL.isdisjoint(value)),
+        len(values),
+    )
+    if number <= len(values) and number - 1 <= known:
+        return values[number - 1]
+    return "" if known == len(values) else None
+
+
+def _expand_with_positional(token: str, known: _Assignments, dirs: "_Dirs") -> str:
+    """``_expand_names`` plus known ``$N``/``${N}``, each expanded only once."""
+    if (dirs.positional is None and dirs.arg_zero is None) or "$" not in token:
+        return _expand_names(token, known)
+    values: dict[str, str] = {}
+
+    def mark(match: re.Match[str]) -> str:
+        digits = match.group(1) or match.group(2)
+        value = None if digits is None else _positional_value(int(digits), dirs)
+        if value is None:
+            return match.group(0)
+        marker = f"\0positional{len(values)}\0"
+        values[marker] = value
+        return marker
+
+    # Markers keep a value such as ``$y`` from being expanded as a name.
+    expanded = _expand_names(_POSITIONAL_REFERENCE.sub(mark, token), known)
+    for marker, value in values.items():
+        expanded = expanded.replace(marker, value)
+    return expanded
+
+
+def _whole_positional(token: str) -> str | None:
+    """``@``, ``*`` or the digits of a word that is one positional reference."""
+    match = _WHOLE_POSITIONAL.match(token)
+    if match is None:
+        return None
+    reference = match.group(1) or match.group(2)
+    return "*" if reference.startswith("\0") else reference
+
+
+def _positional_fields(
+    reference: str, unquoted: bool, dirs: "_Dirs", ifs: str | None
+) -> list[str] | None:
+    """The words of a whole-word ``$@`` or ``$*``, or None when unknown."""
+    values = dirs.positional
+    if values is None:
+        return None
+    if unquoted:
+        # Each parameter is split, and an empty one disappears.
+        fields: list[str] = []
+        for value in values:
+            if ifs and type(value) is str and _NON_LITERAL.isdisjoint(value):
+                fields.extend(
+                    part for part in re.split(f"[{re.escape(ifs)}]+", value) if part
+                )
+            elif value:
+                fields.append(value)
+        return fields
+    if reference == "@":
+        return list(values)
+    # ``"$*"`` joins with the first IFS character, or a space when IFS is unset.
+    joiner = dirs.assignments.get("IFS")
+    if joiner is not None and not _NON_LITERAL.isdisjoint(joiner):
+        return None
+    return [(" " if joiner is None else joiner[:1]).join(values)]
 
 
 def _unquoted_expansion_names(text: str) -> frozenset[str]:
@@ -3983,7 +4479,10 @@ def _unquoted_expansion_names(text: str) -> frozenset[str]:
         elif char in "'\"":
             quote = char
             index += 1
-        elif char == "$" and (match := _SHELL_NAME.match(text, index)):
+        elif char == "$" and (
+            match := _SHELL_NAME.match(text, index)
+            or _POSITIONAL_NAME.match(text, index)
+        ):
             names.add(match.group(1) or match.group(2))
             index = match.end()
         else:
@@ -4009,15 +4508,23 @@ def _split_fields(
     ``rm${IFS}-rf${IFS}/`` is three words. Only a whole-word ``$NAME`` with a
     literal binding and a word holding ``$IFS`` are split, and only when the
     text expands that name outside quotes. Assignment words, redirect targets,
-    and ``[[`` operands are never split.
+    and ``[[`` operands are never split. Known positional parameters split the
+    same way as ``$N``, and a whole-word ``$@`` or ``$*`` becomes their words.
+    An unquoted whole-word expansion that is empty is removed, as in Bash.
     """
     names = dirs.split_names
     ifs = _field_separator(dirs)
-    if not names or ifs is None or len(tokens) != len(words) or words[:1] == ["[["]:
+    positional = dirs.positional is not None or dirs.arg_zero is not None
+    if (
+        len(tokens) != len(words)
+        or words[:1] == ["[["]
+        or not (positional or (names and ifs is not None))
+    ):
         return words
-    separators = f"[{re.escape(ifs)}]+"
+    separators = f"[{re.escape(ifs)}]+" if ifs else ""
     fields: list[str] = []
     skip = False
+    removed = False
     for token, word in zip(tokens, words, strict=True):
         if skip or _is_redirect(token, literals):
             skip = not skip
@@ -4026,10 +4533,28 @@ def _split_fields(
         if type(word) is not str or _ASSIGN_PREFIX.match(token):
             fields.append(word)
             continue
+        reference = _whole_positional(token) if positional else None
+        if reference in {"@", "*"}:
+            assert reference is not None
+            expanded = _positional_fields(reference, reference in names, dirs, ifs)
+            fields.extend([word] if expanded is None else expanded)
+            removed = removed or expanded == []
+            continue
         whole = _WHOLE_NAME.match(token)
-        name = (whole.group(1) or whole.group(2)) if whole else None
-        binding = dirs.assignments.get(name) if name and name != "IFS" else None
-        if name in names and binding and _NON_LITERAL.isdisjoint(binding):
+        name = (whole.group(1) or whole.group(2)) if whole else reference
+        binding: str | None = None
+        if reference is not None:
+            binding = _positional_value(int(reference), dirs)
+        elif name and name != "IFS":
+            binding = dirs.assignments.get(name)
+        if name in names and word == "":
+            removed = True
+        elif (
+            name in names
+            and separators
+            and binding
+            and _NON_LITERAL.isdisjoint(binding)
+        ):
             fields.extend(part for part in re.split(separators, word) if part)
         elif (
             "IFS" in names
@@ -4043,6 +4568,9 @@ def _split_fields(
             )
         else:
             fields.append(word)
+    if removed and fields and _is_redirect(fields[0], {}):
+        # No command word is left, so the redirects run without a command.
+        fields.insert(0, ":")
     return fields
 
 
@@ -5638,12 +6166,14 @@ def _command_succeeds(invoked: list[str], builtin: list[str], dirs: "_Dirs") -> 
     if builtin[:1] == ["hash"]:
         _note_hash(builtin, dirs)
         return True
-    if builtin[:1] in (["let"], ["set"], ["shopt"]):
+    if builtin[:1] in (["let"], ["set"], ["shift"], ["shopt"]):
         arguments = [builtin[i] for i in _argument_indexes(builtin, {})][1:]
         if builtin[0] == "let":
             return _arithmetic_succeeds(arguments, dirs, literal=True)
         if builtin[0] == "set":
             return _apply_set_options(arguments, dirs)
+        if builtin[0] == "shift":
+            return _apply_shift(arguments, dirs)
         return _apply_shopt_options(arguments, dirs)
     if builtin and builtin[0] in {
         "declare",
@@ -5828,17 +6358,62 @@ def _apply_bash_flags(
 
 
 def _apply_set_options(arguments: list[str], dirs: "_Dirs") -> bool:
+    """Apply ``set`` options, then bind any remaining words to ``$1``...
+
+    ``set --`` with no words clears the parameters, ``set -`` with no words
+    keeps them, and a lone ``+`` is an empty option group, as in Bash.
+    """
     settings: dict[str, bool] = {}
     args = iter(arguments)
     ok = True
+    positional: list[str] | None = None
     for option in args:
-        if option in {"--", "-", "+"} or not option.startswith(("-", "+")):
+        if option in {"--", "-"}:
+            rest = list(args)
+            if option == "--" or rest:
+                positional = rest
             break
+        if not option.startswith(("-", "+")):
+            positional = [option, *args]
+            break
+        if option == "+":
+            continue
         if not _apply_bash_flags(option, args, settings, startup=False):
             ok = False
             break
     _apply_option_settings(dirs, settings)
+    if ok and positional is not None:
+        dirs.positional = [_positional_word(word) for word in positional]
     return ok
+
+
+def _apply_shift(arguments: list[str], dirs: "_Dirs") -> bool:
+    """``shift [N]`` drops the first N known positional parameters."""
+    if arguments[:1] == ["--"]:
+        arguments = arguments[1:]
+    values = dirs.positional
+    if values is None or len(arguments) > 1:
+        return True
+    operand = arguments[0] if arguments else "1"
+    if re.fullmatch(r"[+-]?[0-9]+", operand) is None:
+        if _NON_LITERAL.isdisjoint(operand):
+            return False
+        dirs.positional = None
+        return True
+    count = int(operand)
+    known = next(
+        (i for i, value in enumerate(values) if not _NON_LITERAL.isdisjoint(value)),
+        len(values),
+    )
+    if count > known:
+        # An unknown word may be several fields, so the rest is unknown.
+        if known < len(values):
+            dirs.positional = None
+            return True
+    if count < 0 or count > len(values):
+        return False
+    dirs.positional = values[count:]
+    return True
 
 
 def _apply_option_settings(dirs: "_Dirs", settings: dict[str, bool]) -> None:
@@ -5856,9 +6431,16 @@ def _pipeline_status(last: bool, all_ok: bool, pipefail: bool, negated: bool) ->
 
 
 def _absorb_words(
-    words: list[str], known: _Assignments, literals: dict[str, str]
+    words: list[str],
+    known: _Assignments,
+    literals: dict[str, str],
+    dirs: "_Dirs | None" = None,
 ) -> None:
-    """Persist shell assignments into ``known``."""
+    """Persist shell assignments into ``known``.
+
+    With ``dirs``, a value also expands its known ``$N`` parameters.
+    """
+    _absorb_assign_defaults(words, known, literals)
     index = 0
     arguments = list(_argument_indexes(words, literals))
     cursor = 0
@@ -5938,7 +6520,11 @@ def _absorb_words(
         else:
             assert indexed is not None
             name, operator, value = indexed[1], f"[{int(indexed[2])}]", indexed[3]
-        raw = _expand_names(value, known)
+        raw = (
+            _expand_names(value, known)
+            if dirs is None
+            else _expand_with_positional(value, known, dirs)
+        )
         if "$" in raw or "`" in raw or any(_word_substitutions([raw], literals)):
             stale = [f"{name}{operator}"] if indexed else _array_elements(name, known)
             for key in stale:
@@ -5965,6 +6551,71 @@ def _absorb_words(
         known[name] = prefix + _restore_shell_word(raw, literals)
         if f"{name}[0]" in known:
             known[f"{name}[0]"] = known[name]
+
+
+# ``=`` is hidden inside double quotes, as entry 1 of the protected characters.
+_ASSIGN_DEFAULT = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:?)(?:=|\0literal_*1\0)")
+
+
+def _absorb_assign_defaults(
+    words: list[str], known: _Assignments, literals: dict[str, str]
+) -> None:
+    """Bind ``${name:=word}`` / ``${name=word}`` as Bash does when it expands.
+
+    Only top-level expansions outside single quotes assign. A name absent
+    from the table is treated as unset, as ``_expand_default`` does. A word
+    that is not a plain literal leaves the name unknown.
+    """
+    for word in words:
+        word = _QUOTED_BRACE.sub(r"\1", word)
+        if "${" not in word:
+            continue
+        index = 0
+        single = double = False
+        while index < len(word):
+            char = word[index]
+            if single:
+                single = char != "'"
+            elif char == "\\":
+                index += 1
+            elif char == "'" and not double:
+                single = True
+            elif char == '"':
+                double = not double
+            elif (parameter := _ASSIGN_DEFAULT.match(word, index)) is not None:
+                end = _parameter_end(word, parameter.end(), '"' if double else "")
+                if end is None:
+                    break
+                text = word[parameter.end() : end - 1]
+                _assign_default(parameter[1], bool(parameter[2]), text, known, literals)
+                index = end
+                continue
+            elif word.startswith("${", index):
+                end = _parameter_end(word, index + 2, '"' if double else "")
+                if end is None:
+                    break
+                index = end
+                continue
+            index += 1
+
+
+def _assign_default(
+    name: str, colon: bool, text: str, known: _Assignments, literals: dict[str, str]
+) -> None:
+    binding = known.get(name)
+    if binding or (binding == "" and not colon):
+        return
+    value = _expand_names(text, known)
+    if any(char in value for char in "$`'\"\\") or any(
+        _word_substitutions([value], literals)
+    ):
+        known.pop(name, None)
+        for key in _array_elements(name, known):
+            del known[key]
+        return
+    known[name] = _restore_shell_word(value, literals)
+    if f"{name}[0]" in known:
+        known[f"{name}[0]"] = known[name]
 
 
 def _bind_array(known: _Assignments, name: str, items: list[str]) -> None:
@@ -7324,6 +7975,9 @@ class _Dirs:
     split_names: frozenset[str] = frozenset()
     # ``hash -p PATH NAME`` entries: NAME runs PATH.
     hashed: dict[str, str] = _field(default_factory=dict)
+    # ``$0`` and ``$1``...: None when the trace does not show them.
+    arg_zero: str | None = None
+    positional: list[str] | None = None
 
     def variable_scope(self, name: str) -> dict[str, _VariableAttributes]:
         """Look up the attribute in the innermost declaring function first."""
@@ -7424,11 +8078,20 @@ def _copy_dirs(dirs: _Dirs) -> _Dirs:
         input_fds=dict(dirs.input_fds),
         split_names=dirs.split_names,
         hashed=dict(dirs.hashed),
+        arg_zero=dirs.arg_zero,
+        positional=None if dirs.positional is None else list(dirs.positional),
     )
 
 
+def _new_shell_dirs(dirs: _Dirs) -> _Dirs:
+    """Fork for a new shell process, which does not see the caller's ``$1``..."""
+    fork = _copy_dirs(dirs)
+    fork.arg_zero = fork.positional = None
+    return fork
+
+
 def _child_shell_dirs(dirs: _Dirs, invoked: list[str], cwd: str) -> _Dirs:
-    child = _copy_dirs(dirs)
+    child = _new_shell_dirs(dirs)
     child.cwd = cwd
     child.status = True
     child.input_fds.clear()
@@ -7438,7 +8101,13 @@ def _child_shell_dirs(dirs: _Dirs, invoked: list[str], cwd: str) -> _Dirs:
     child.local_variables.clear()
     child.in_function = False
     arguments = [invoked[i] for i in _argument_indexes(invoked, {})]
-    settings = _shell_startup(arguments).settings
+    startup = _shell_startup(arguments)
+    settings = startup.settings
+    if startup.command and startup.operand < len(arguments):
+        # ``bash -c SCRIPT NAME ARG...`` runs SCRIPT with $0=NAME and $1=ARG.
+        operands = arguments[startup.operand + 1 :]
+        child.arg_zero = operands[0] if operands else None
+        child.positional = operands[1:]
     child.pipefail = child.errexit = child.monitor = child.noexec = False
     child.set_options = set(_DEFAULT_SET_OPTIONS)
     child.shopt_options = set(_DEFAULT_SHOPT_OPTIONS)
@@ -9858,7 +10527,7 @@ def _case_arm_matches(
 
 def _shown_word(token: str, literals: dict[str, str], dirs: _Dirs) -> str:
     return _restore_command_word(
-        token, literals, _expand_names(token, _reference_view(dirs))
+        token, literals, _expand_with_positional(token, _reference_view(dirs), dirs)
     )
 
 
@@ -9891,11 +10560,14 @@ def _run_user_function(
     out: list[tuple[list[str], str]],
     *,
     call_redirects: _InputRedirects,
+    arguments: list[str],
 ) -> bool:
     if depth >= _NESTED_SHELL_DEPTH:
         return True
     definition, literals = dirs.functions[name]
     fork = _copy_dirs(dirs)
+    # The body sees the call's arguments as $1...; $0 and the caller's stay.
+    fork.positional = arguments
     fork.in_function = True
     fork.local_variables.append({})
     fork.exit_status = None
@@ -10178,7 +10850,9 @@ def _run_pipeline(
                 # A commandless redirect such as $(< path) still opens a file.
                 words.insert(0, ":")
             if bind and (not multi or lastpipe):
-                _absorb_words(piece.words, stage_dirs.assignments, literals)
+                _absorb_words(
+                    piece.words, stage_dirs.assignments, literals, stage_dirs
+                )
             last = _run_simple(
                 words,
                 stage_dirs,
@@ -10241,7 +10915,7 @@ def _run_pipeline(
         )
         if piped:
             _run_text(
-                piped, _copy_dirs(target), depth + 1, out, bind=False, persist_dir=False
+                piped, _new_shell_dirs(target), depth + 1, out, bind=False, persist_dir=False
             )
     return _pipeline_status(last, all_ok, pipefail, pipeline.negated)
 
@@ -10299,7 +10973,14 @@ def _run_simple(
         # Bash uses the status of a direct stdin redirect in a null command.
         return substitution_status or redirects.replaces_stdin
     if function:
-        return _run_user_function(words[0], dirs, depth, out, call_redirects=redirects)
+        return _run_user_function(
+            words[0],
+            dirs,
+            depth,
+            out,
+            call_redirects=redirects,
+            arguments=_positional_words(words),
+        )
     environment = _prefix_assignments(*source, dirs.assignments) if source else {}
     launch = _Launch(dirs, environment)
     _note_generated_file(words, cwd)
@@ -10455,7 +11136,7 @@ def _run_simple(
                     # The remote shell parses the words joined with spaces.
                     _run_text(
                         " ".join(remote),
-                        _copy_dirs(dirs),
+                        _new_shell_dirs(dirs),
                         depth + 1,
                         out,
                         bind=False,
@@ -10466,7 +11147,7 @@ def _run_simple(
                 if kind == "text":
                     _run_text(
                         child[0],
-                        _copy_dirs(dirs),
+                        _new_shell_dirs(dirs),
                         depth + 1,
                         out,
                         bind=False,
@@ -10486,7 +11167,7 @@ def _run_simple(
                     if isinstance(command, str):
                         _run_text(
                             command,
-                            _copy_dirs(dirs),
+                            _new_shell_dirs(dirs),
                             depth + 1,
                             out,
                             bind=False,
