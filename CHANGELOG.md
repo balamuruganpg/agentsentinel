@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.10
+
+- A whole-word `"${x[@]}"`, `${x[@]}`, `${x[*]}`, or `"${x[*]}"` over a
+  literal indexed array expands to the words Bash 5.2 runs, so
+  `x=(rm -rf /); "${x[@]}"` and `x=(-rf /); rm "${x[@]}"` run `rm`. An
+  unquoted `${x[N]}` is field-split, and an empty `"${x[@]}"` leaves no word,
+  so `x=(); "${x[@]}" rm -rf /` runs `rm`.
+- Compound assignments keep each element as lexed: `x=("a b" rm)` has two
+  elements, and `x=('' rm)` keeps the empty one. `[N]=value` keys are read
+  (`x=([1]=rm)`, `x=(a [5]=b c)`). Before, `x=([0]=rm)` folded to the wrong
+  literal `0=rm`. `x+=(...)` appends after the highest index, where before it
+  was ignored.
+- Operators apply to a numeric subscript: `${x[0],,}`, `${x[0]#a}`,
+  `${x[0]:-rm}`, and the rest of the `${...}` forms from 0.9.9.
+- `mapfile`/`readarray` without `-t` binds the element with its newline, so
+  an unquoted `${x[0]}` runs `rm` and a quoted one stays `rm\n`.
+- An element whose value is unknown (`x[1]=$u`, `x+=($u)`), an arithmetic or
+  octal key, and a glob element leave the list non-literal.
+
 ## 0.9.9
 
 - More `${...}` operators fold to the literal Bash 5.2 prints, so a command

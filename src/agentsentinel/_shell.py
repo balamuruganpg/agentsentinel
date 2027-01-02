@@ -480,6 +480,9 @@ class _Piece:
     )
     saw_in: bool = False
     redirects: list[str] = _field(default_factory=list)
+    # ``for NAME`` / ``select NAME``: the loop variable, and whether it is select.
+    loop_name: str = ""
+    select: bool = False
 
 
 @dataclass
@@ -538,7 +541,20 @@ class _ArithmeticExpression(str):
 
 
 class _ArrayAssignment(str):
-    """A compound array assignment retained as a single shell word."""
+    """A compound array assignment retained as a single shell word.
+
+    ``elements`` holds the lexed words between the parentheses, so a quoted
+    element that contains a space stays one element.
+    """
+
+    elements: tuple[str, ...] | None = None
+
+    def __new__(
+        cls, word: str, elements: tuple[str, ...] | None = None
+    ) -> "_ArrayAssignment":
+        assignment = super().__new__(cls, word)
+        assignment.elements = elements
+        return assignment
 
 
 class _JoinedSyntaxToken(str):
@@ -2314,6 +2330,7 @@ def _heredoc_simple(
             [],
             call_redirects=redirects,
             arguments=_positional_words(words),
+            environment=launch.environment,
         )
         return index, ok, [], False
     actions: list[_HeredocAction] = []
@@ -3569,6 +3586,8 @@ class _CaseBraceScan:
 
 
 _ASSIGNMENT_START = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\s]*\])?\+?=")
+# A ``[N]=`` element of a compound assignment such as ``x=([1]=rm)``.
+_COMPOUND_KEY_START = re.compile(r"\[[^\]\s]*\]\+?=")
 
 
 class _WordBraceScan:
@@ -3589,6 +3608,7 @@ class _WordBraceScan:
         self.role = ""
         self.subscript_end = 0
         self.function_name = False
+        self.compound = False
 
     def escaped_word(self) -> None:
         """A word that opens with a backslash is never an assignment."""
@@ -3607,6 +3627,22 @@ class _WordBraceScan:
         elif char in "&|" and (previous in "<>" or text.startswith("&>", index)):
             # Part of ``>&``, ``<&``, ``>|``, or ``&>``.
             self.role = ""
+        elif char == "(" and previous == "=" and not word_start:
+            # ``NAME=(`` opens a compound assignment; its words are elements.
+            self.compound = True
+            self.role = ""
+        elif self.compound and char == ")":
+            self.compound = False
+            self.command_start = True
+            self.role = ""
+        elif self.compound:
+            if char in " \t\r\n":
+                self.role = ""
+            elif word_start and (key := _COMPOUND_KEY_START.match(text, index)):
+                self.role = "assignment"
+                self.subscript_end = key.end()
+            elif word_start:
+                self.role = ""
         elif char in "();&|\n":
             self.command_start = True
             self.redirect_pending = False
@@ -3824,8 +3860,41 @@ _SUBSCRIPT = re.compile(r"\[(\d+|[@*])\]")
 _QUOTED_SUBSCRIPT = re.compile(r"\0literal_*quoted([\[\]@*])\0")
 
 
+# Marks an indexed array with an element whose value is unknown. The key has
+# no ``[`` after the name, so subscript arithmetic never reads it.
+_PARTIAL_ARRAY = "\0partial"
+_ELEMENT_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\[(-?[0-9]+)\]\Z")
+
+
 def _array_elements(name: str, known: _Assignments) -> list[str]:
-    return [key for key in known if key.startswith(f"{name}[")]
+    """Element keys of ``name``, and its unknown-element marker."""
+    marker = f"{name}{_PARTIAL_ARRAY}"
+    return [key for key in known if key.startswith(f"{name}[") or key == marker]
+
+
+def _array_indexes(name: str, known: _Assignments) -> list[int]:
+    prefix = f"{name}["
+    return [
+        int(match[1])
+        for key in known
+        if key.startswith(prefix) and (match := _ELEMENT_KEY.match(key))
+    ]
+
+
+def _array_values(name: str, known: _Assignments) -> list[str] | None:
+    """The elements of ``${name[@]}`` in index order, or None when unknown.
+
+    A scalar is a one-element array, and an unset name has none.
+    """
+    if f"{name}{_PARTIAL_ARRAY}" in known:
+        return None
+    indexes = sorted(_array_indexes(name, known))
+    if indexes:
+        return [known[f"{name}[{index}]"] or "" for index in indexes]
+    if name not in known:
+        return None
+    binding = known[name]
+    return [] if binding is None else [binding]
 
 
 def _expand_subscript(name: str, index: str, known: _Assignments) -> str | None:
@@ -3835,14 +3904,11 @@ def _expand_subscript(name: str, index: str, known: _Assignments) -> str | None:
     scalar is known. ``@`` and ``*`` expand only when the whole array is one
     known element, so no field splitting is needed.
     """
-    elements = _array_elements(name, known)
     if index in "@*":
-        if not elements:
-            index = "0"
-        elif elements == [f"{name}[0]"]:
-            return known[elements[0]] or ""
-        else:
+        values = _array_values(name, known)
+        if values is None or len(values) > 1:
             return None
+        return values[0] if values else ""
     key = f"{name}[{int(index)}]"
     if key in known:
         return known[key] or ""
@@ -4241,11 +4307,35 @@ def _expand_braced(
         return None
     if rest[0] in "[\0":
         subscript = _SUBSCRIPT.fullmatch(_QUOTED_SUBSCRIPT.sub(r"\1", rest))
-        return (
-            None
-            if subscript is None
-            else _expand_subscript(name, subscript.group(1), known)
-        )
+        if subscript is not None:
+            return _expand_subscript(name, subscript.group(1), known)
+        element = _ELEMENT_SUBSCRIPT.match(rest)
+        if element is None or element.end() == len(rest):
+            return None
+        # ``${x[N]<op>}`` applies the operator to element N.
+        name = _element_key(name, int(element[1]), known)
+        rest = _unmark_operator(rest[element.end() :], 3)
+    return _expand_operator(name, rest, known, quoted)
+
+
+# ``[N]`` at the start of an operand, with brackets the lexer may have marked.
+_ELEMENT_SUBSCRIPT = re.compile(
+    r"(?:\[|\0literal_*quoted\[\0)([0-9]+)(?:\]|\0literal_*quoted\]\0)"
+)
+
+
+def _element_key(name: str, index: int, known: _Assignments) -> str:
+    """The table key holding element ``index``: a scalar is element 0."""
+    key = f"{name}[{index}]"
+    if key not in known and index == 0 and name in known:
+        return name
+    return key
+
+
+def _expand_operator(
+    name: str, rest: str, known: _Assignments, quoted: bool
+) -> str | None:
+    """Apply the operator text after a name. ``name`` may be an element key."""
     if rest[0] in "-=":
         return _expand_default(name, rest[1:], known, colon=False)
     if rest[0] == "+":
@@ -4427,6 +4517,51 @@ def _positional_fields(
     values = dirs.positional
     if values is None:
         return None
+    return _list_fields(values, reference, unquoted, dirs, ifs)
+
+
+# A whole-word ``${name[@]}``, ``${name[*]}``, or ``${name[N]}``. Inside double
+# quotes the lexer marks the braces, the brackets, and ``*``.
+_WHOLE_ARRAY = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\[([0-9]+|[@*])\]\}\Z")
+_QUOTED_WHOLE_ARRAY = re.compile(
+    r"\$\0literal_*quoted\{\0([A-Za-z_][A-Za-z0-9_]*)\0literal_*quoted\[\0"
+    r"([0-9]+|@|\0literal_*quoted\*\0)\0literal_*quoted\]\0\0literal_*quoted\}\0\Z"
+)
+
+
+def _array_fields(token: str, dirs: "_Dirs", ifs: str | None) -> list[str] | None:
+    """The words of a whole-word array expansion, or None when not one.
+
+    ``"${x[@]}"`` is one word per element, ``"${x[*]}"`` joins them, and an
+    unquoted form splits each element. A quoted ``"${x[N]}"`` is already one
+    word, so it is left to the caller.
+    """
+    quoted = False
+    match = _WHOLE_ARRAY.match(token)
+    if match is None:
+        match = _QUOTED_WHOLE_ARRAY.match(token)
+        quoted = True
+    if match is None:
+        return None
+    name, subscript = match[1], match[2]
+    if subscript.startswith("\0"):
+        subscript = "*"
+    known = dirs.assignments
+    if subscript in ("@", "*"):
+        values = _array_values(name, known)
+        if values is None:
+            return None
+        return _list_fields(values, subscript, not quoted, dirs, ifs)
+    if quoted:
+        return None
+    value = _expand_subscript(name, subscript, known)
+    return None if value is None else _list_fields([value], "@", True, dirs, ifs)
+
+
+def _list_fields(
+    values: list[str], reference: str, unquoted: bool, dirs: "_Dirs", ifs: str | None
+) -> list[str] | None:
+    """The words of ``$@``/``$*`` or ``${x[@]}``/``${x[*]}`` over ``values``."""
     if unquoted:
         # Each parameter is split, and an empty one disappears.
         fields: list[str] = []
@@ -4515,10 +4650,10 @@ def _split_fields(
     names = dirs.split_names
     ifs = _field_separator(dirs)
     positional = dirs.positional is not None or dirs.arg_zero is not None
-    if (
-        len(tokens) != len(words)
-        or words[:1] == ["[["]
-        or not (positional or (names and ifs is not None))
+    if len(tokens) != len(words) or words[:1] == ["[["]:
+        return words
+    if not (positional or (names and ifs is not None)) and not any(
+        "${" in token or "$\0" in token for token in tokens
     ):
         return words
     separators = f"[{re.escape(ifs)}]+" if ifs else ""
@@ -4532,6 +4667,11 @@ def _split_fields(
             continue
         if type(word) is not str or _ASSIGN_PREFIX.match(token):
             fields.append(word)
+            continue
+        elements = _array_fields(token, dirs, ifs)
+        if elements is not None:
+            fields.extend(elements)
+            removed = removed or elements == []
             continue
         reference = _whole_positional(token) if positional else None
         if reference in {"@", "*"}:
@@ -5206,15 +5346,16 @@ def _take_array_assignment(
         return None
     opener = tokens[index + 1]
     if opener == "()":
-        return _ArrayAssignment(tokens[index] + opener), index + 2
+        return _ArrayAssignment(tokens[index] + opener, ()), index + 2
     if opener != "(":
         return None
     start = index + 2
     for end in range(start, len(tokens)):
         token = tokens[end]
         if token == ")":
-            array = " ".join(tokens[start:end])
-            return _ArrayAssignment(f"{tokens[index]}({array})"), end + 1
+            elements = tuple(tokens[start:end])
+            array = " ".join(elements)
+            return _ArrayAssignment(f"{tokens[index]}({array})", elements), end + 1
         if token in (_WORD_STOP - {"\n"}) | {"()"} | _CASE_TERMINATORS or _is_redirect(
             token, literals
         ):
@@ -5824,6 +5965,8 @@ def _parse_for_piece(
 ) -> tuple[_Piece, int] | None:
     if depth >= 64 or index + 1 >= len(tokens):
         return None
+    select = tokens[index] == "select"
+    loop_name = tokens[index + 1]
     index += 2
     # ``for NAME newline_list in`` and ``... ; newline_list do`` are both valid.
     while index < len(tokens) and tokens[index] == "\n":
@@ -5860,7 +6003,9 @@ def _parse_for_piece(
         return None
     index += 1
     redirects, index = _take_trailing_redirects(tokens, index, literals, closing)
-    return _Piece("for", words, body, saw_in=saw_in, redirects=redirects), index
+    piece = _Piece("for", words, body, saw_in=saw_in, redirects=redirects)
+    piece.loop_name, piece.select = loop_name, select
+    return piece, index
 
 
 def _parse_case_piece(
@@ -6462,19 +6607,31 @@ def _absorb_words(
             cursor += 1
         start = arguments[cursor] if cursor < len(arguments) else len(words)
         program = words[start] if start < len(words) else ""
-    if program == "local":
+    if program == "local" and (dirs is None or not dirs.in_function):
+        # Outside a function ``local`` is an error and binds nothing.
         return
-    if program in {"printf", "read", "mapfile", "readarray"} and words[
+    if program in {"printf", "read", "mapfile", "readarray", "getopts"} and words[
         start : start + 1
     ] == [program]:
-        binding = _builtin_binding(
-            program, words, start, arguments[cursor + 1 :], literals
+        binding = (
+            None
+            if program == "getopts"
+            else _builtin_binding(
+                program, words, start, arguments[cursor + 1 :], literals
+            )
         )
         if binding is not None:
             if program in {"mapfile", "readarray"}:
-                _bind_array(known, binding[0], [binding[1]])
+                _bind_array(known, binding[0], [(None, binding[1])])
             else:
                 known[binding[0]] = binding[1]
+        else:
+            # The builtin still assigns its names, to a value not known here.
+            operands = [
+                _restore_shell_word(words[i], literals) for i in arguments[cursor + 1 :]
+            ]
+            for name in _builtin_targets(program, operands):
+                _forget_binding(known, name)
         return
     if words[start : start + 1] == ["unset"]:
         names = [
@@ -6489,10 +6646,10 @@ def _absorb_words(
         for name in names:
             if _VARIABLE_NAME.fullmatch(name):
                 known[name] = None
-                for element in [key for key in known if key.startswith(f"{name}[")]:
+                for element in _array_elements(name, known):
                     del known[element]
         return
-    if program in {"export", "declare", "typeset", "readonly"}:
+    if program in {"export", "declare", "typeset", "readonly", "local"}:
         words = [words[i] for i in arguments[cursor + 1 :]]
         while index < len(words) and words[index].startswith("-"):
             index += 1
@@ -6514,6 +6671,14 @@ def _absorb_words(
         if match is None and indexed is None:
             if program == "export" and _VARIABLE_NAME.fullmatch(word):
                 continue
+            if program == "local" and _VARIABLE_NAME.fullmatch(word):
+                # A new local starts unset unless it inherits the caller's value.
+                assert dirs is not None
+                scope = dirs.local_variables[-1] if dirs.local_variables else {}
+                if word not in scope and "localvar_inherit" not in dirs.shopt_options:
+                    _forget_binding(known, word)
+                    known[word] = None
+                continue
             break
         if match is not None:
             name, operator, value = match.groups()
@@ -6525,22 +6690,31 @@ def _absorb_words(
             if dirs is None
             else _expand_with_positional(value, known, dirs)
         )
+        compound = raw.startswith("(") and raw.endswith(")") and indexed is None
         if "$" in raw or "`" in raw or any(_word_substitutions([raw], literals)):
             stale = [f"{name}{operator}"] if indexed else _array_elements(name, known)
             for key in stale:
                 known.pop(key, None)
+            if indexed or compound:
+                # An unknown element: ``${name[@]}`` no longer has a literal list.
+                known[f"{name}{_PARTIAL_ARRAY}"] = None
+            if operator in {"=", "[0]"} or (operator == "+=" and not compound):
+                # ``$name`` is element 0, whose new value is unknown: the old
+                # literal no longer holds.
+                known.pop(name, None)
             continue
-        if raw.startswith("(") and raw.endswith(")") and indexed is None:
-            if operator == "=":
-                items = [
-                    _restore_shell_word(item, literals) for item in raw[1:-1].split()
-                ]
-                if any(_ARRAY_GLOB.intersection(item) for item in items):
-                    known.pop(name, None)
-                    for key in _array_elements(name, known):
-                        del known[key]
-                else:
-                    _bind_array(known, name, items)
+        if compound:
+            items = _compound_items(word, raw, known, literals, dirs)
+            if items is not None and not any(
+                _ARRAY_GLOB.intersection(item) for _key, item in items
+            ):
+                _bind_array(known, name, items, append=operator == "+=")
+            elif operator == "+=":
+                known[f"{name}{_PARTIAL_ARRAY}"] = None
+            else:
+                known.pop(name, None)
+                for key in _array_elements(name, known):
+                    del known[key]
             continue
         if indexed is not None:
             known[f"{name}{operator}"] = _restore_shell_word(raw, literals)
@@ -6618,13 +6792,136 @@ def _assign_default(
         known[f"{name}[0]"] = known[name]
 
 
-def _bind_array(known: _Assignments, name: str, items: list[str]) -> None:
-    """Record a literal indexed array: ``$name`` is element 0."""
+def _forget_binding(known: _Assignments, name: str) -> None:
+    """Drop ``name`` and its elements: it now holds a value not known here."""
+    if not _VARIABLE_NAME.fullmatch(name):
+        return
+    known.pop(name, None)
     for key in _array_elements(name, known):
         del known[key]
-    known[name] = items[0] if items else ""
-    for position, item in enumerate(items):
+
+
+# Options of ``read`` and ``mapfile`` that take a value, glued or as the next word.
+_READ_VALUE_OPTIONS = frozenset("adinNptu")
+_MAPFILE_VALUE_OPTIONS = frozenset("dnOsuCc")
+
+
+def _builtin_targets(program: str, operands: list[str]) -> list[str]:
+    """Names ``read``, ``mapfile``, ``printf -v``, or ``getopts`` assigns."""
+    if program == "getopts":
+        return [*operands[1:2], "OPTARG", "OPTIND"]
+    if program == "printf":
+        if operands[:1] == ["-v"]:
+            return operands[1:2]
+        if operands[:1] and operands[0].startswith("-v"):
+            return [operands[0][2:]]
+        return []
+    takes_value = _READ_VALUE_OPTIONS if program == "read" else _MAPFILE_VALUE_OPTIONS
+    arrays: list[str] = []
+    index = 0
+    while index < len(operands):
+        option = operands[index]
+        if option == "--":
+            index += 1
+            break
+        if not option.startswith("-") or option == "-":
+            break
+        for position, flag in enumerate(option[1:], 1):
+            if flag in takes_value:
+                value = option[position + 1 :]
+                if not value and index + 1 < len(operands):
+                    index += 1
+                    value = operands[index]
+                if flag == "a" and program == "read":
+                    arrays.append(value)
+                break
+        index += 1
+    names = operands[index:]
+    if program == "read":
+        # ``-a NAME`` takes every word, and no name at all means ``REPLY``.
+        return arrays or names or ["REPLY"]
+    return names[:1] or ["MAPFILE"]
+
+
+def _bind_array(
+    known: _Assignments,
+    name: str,
+    items: list[tuple[int | None, str]],
+    *,
+    append: bool = False,
+) -> None:
+    """Record a literal indexed array: ``$name`` is element 0.
+
+    Each item is ``(index, value)``. An item without an index goes after the
+    previous one, as in ``x=(a [5]=b c)``, which sets 0, 5, and 6. ``append``
+    is ``name+=(...)``: it starts after the highest index, and a scalar is
+    element 0.
+    """
+    position = 0
+    if append:
+        indexes = _array_indexes(name, known)
+        if indexes:
+            position = max(indexes) + 1
+        elif known.get(name) is not None:
+            known[f"{name}[0]"] = known[name]
+            position = 1
+    else:
+        for key in _array_elements(name, known):
+            del known[key]
+    for index, item in items:
+        position = position if index is None else index
         known[f"{name}[{position}]"] = item
+        position += 1
+    if f"{name}[0]" in known:
+        known[name] = known[f"{name}[0]"]
+    elif not append:
+        # Without element 0, ``$name`` is unset and ``"${name[@]}"`` may be empty.
+        known[name] = None
+
+
+# ``[N]=value`` inside ``name=(...)``. A leading zero is octal in Bash.
+_COMPOUND_KEY = re.compile(r"\[(0|[1-9][0-9]*)\]=(.*)\Z", re.DOTALL)
+
+
+def _compound_items(
+    word: str,
+    raw: str,
+    known: _Assignments,
+    literals: dict[str, str],
+    dirs: "_Dirs | None",
+) -> list[tuple[int | None, str]] | None:
+    """The ``(index, value)`` elements of ``name=(...)``, or None when unknown.
+
+    A lexed element is one value, even with a quoted space or when empty.
+    An unquoted expansion in an element splits on whitespace, and an empty
+    one is dropped. Any other subscript, such as ``[i]=`` or ``[0]+=``, is
+    unknown.
+    """
+    elements = word.elements if isinstance(word, _ArrayAssignment) else None
+    if elements is None:
+        return [
+            (None, _restore_shell_word(item, literals)) for item in raw[1:-1].split()
+        ]
+    items: list[tuple[int | None, str]] = []
+    for element in elements:
+        index: int | None = None
+        if element.startswith("["):
+            keyed = _COMPOUND_KEY.match(element)
+            if keyed is None:
+                return None
+            index, element = int(keyed[1]), keyed[2]
+        value = (
+            _expand_names(element, known)
+            if dirs is None
+            else _expand_with_positional(element, known, dirs)
+        )
+        if value == element or index is not None:
+            items.append((index, _restore_shell_word(value, literals)))
+        else:
+            items.extend(
+                (None, _restore_shell_word(part, literals)) for part in value.split()
+            )
+    return items
 
 
 def _builtin_binding(
@@ -6641,6 +6938,7 @@ def _builtin_binding(
     surrounding IFS whitespace trimmed, are folded.
     """
     raw = [words[i] for i in operand_indexes]
+    newline = ""
     if program == "printf":
         if len(raw) < 3 or raw[0] != "-v":
             return None
@@ -6655,9 +6953,12 @@ def _builtin_binding(
     else:
         raw_only = False
         if program in {"mapfile", "readarray"}:
-            if raw[:1] != ["-t"]:
-                return None
-            raw_only, raw = True, raw[1:]
+            # Without ``-t`` the element keeps the line's newline.
+            if raw[:1] == ["-t"]:
+                raw = raw[1:]
+            else:
+                newline = "\n"
+            raw_only = True
         while raw[:1] == ["-r"] and program == "read":
             raw_only, raw = True, raw[1:]
         if raw[:1] == ["--"]:
@@ -6683,7 +6984,7 @@ def _builtin_binding(
         value = value.strip(" \t\n")
     elif program != "printf" and "\n" in value:
         return None
-    return name, value
+    return name, value + newline
 
 
 def _replace_names(value: str, assignments: _Assignments) -> str:
@@ -7978,6 +8279,12 @@ class _Dirs:
     # ``$0`` and ``$1``...: None when the trace does not show them.
     arg_zero: str | None = None
     positional: list[str] | None = None
+    # Product of the iteration counts of the ``for`` loops being walked.
+    loop_weight: int = 1
+    # Pipelines a loop's later words may still run, shared by every fork of
+    # the trace, and whether a later word of a loop is being walked.
+    loop_budget: list[int] = _field(default_factory=lambda: [_LOOP_WORK_BUDGET])
+    loop_repeat: bool = False
 
     def variable_scope(self, name: str) -> dict[str, _VariableAttributes]:
         """Look up the attribute in the innermost declaring function first."""
@@ -8080,6 +8387,9 @@ def _copy_dirs(dirs: _Dirs) -> _Dirs:
         hashed=dict(dirs.hashed),
         arg_zero=dirs.arg_zero,
         positional=None if dirs.positional is None else list(dirs.positional),
+        loop_weight=dirs.loop_weight,
+        loop_budget=dirs.loop_budget,
+        loop_repeat=dirs.loop_repeat,
     )
 
 
@@ -10553,6 +10863,27 @@ def _reference_view(dirs: _Dirs) -> _Assignments:
     return view
 
 
+def _return_assignments(dirs: _Dirs, fork: _Dirs, temporary: _Assignments) -> None:
+    """Give the caller a function body's assignments, except to its locals.
+
+    Bash scopes variables dynamically: a name the body did not declare local
+    is the caller's, so the caller sees its new value after the call.
+    """
+    local = fork.local_variables[-1] if fork.local_variables else {}
+    keys = [
+        *fork.assignments,
+        *(key for key in dirs.assignments if key not in fork.assignments),
+    ]
+    for key in keys:
+        base = _VARIABLE_NAME.match(key)
+        if base is None or base[0] in local or base[0] in temporary:
+            continue
+        if key in fork.assignments:
+            dirs.assignments[key] = fork.assignments[key]
+        else:
+            dirs.assignments.pop(key, None)
+
+
 def _run_user_function(
     name: str,
     dirs: _Dirs,
@@ -10561,11 +10892,18 @@ def _run_user_function(
     *,
     call_redirects: _InputRedirects,
     arguments: list[str],
+    environment: _Assignments | None = None,
 ) -> bool:
-    if depth >= _NESTED_SHELL_DEPTH:
+    if depth >= _NESTED_SHELL_DEPTH or (dirs.loop_repeat and dirs.loop_budget[0] <= 0):
         return True
     definition, literals = dirs.functions[name]
     fork = _copy_dirs(dirs)
+    # ``NAME=value f`` is visible in the body and discarded when it returns.
+    temporary = environment or {}
+    for variable, value in temporary.items():
+        _forget_binding(fork.assignments, variable)
+        if value is not None:
+            fork.assignments[variable] = value
     # The body sees the call's arguments as $1...; $0 and the caller's stay.
     fork.positional = arguments
     fork.in_function = True
@@ -10585,6 +10923,7 @@ def _run_user_function(
     ok = _run_list(
         definition.body, fork, depth + 1, out, literals, persist_dir=True, bind=True
     )
+    _return_assignments(dirs, fork, temporary)
     dirs.variables = fork.variables
     dirs.local_variables = fork.local_variables[:-1]
     if fork.abort_shell:
@@ -10597,6 +10936,121 @@ def _run_user_function(
     dirs.errexit = fork.errexit
     dirs.shopt_options = fork.shopt_options
     dirs.set_options = fork.set_options
+    return ok
+
+
+# A command walks at most this many ``for`` bodies, counting nested loops as
+# the product of their word counts. A longer list walks the body once.
+_LOOP_ITERATION_LIMIT = 32
+# Pipelines the later words of loops may run in one trace. Past it a later
+# word still walks the body, but no longer enters shell functions: otherwise a
+# recursive function repeats its whole call tree for each word of its loop.
+_LOOP_WORK_BUDGET = 1000
+
+
+def _loop_values(
+    piece: _Piece, literals: dict[str, str], dirs: _Dirs
+) -> list[str] | None:
+    """The words a ``for`` or ``select`` list expands to, or None when unknown.
+
+    Without ``in`` the list is ``"$@"``. A word that may expand to another
+    value, a glob, or a split of an assignment-like word is unknown.
+    """
+    if not piece.saw_in:
+        values = _positional_fields("@", False, dirs, _field_separator(dirs))
+    else:
+        tokens = piece.words
+        if any(
+            _is_redirect(token, literals)
+            or (_ASSIGN_PREFIX.match(token) and not _NON_LITERAL.isdisjoint(token))
+            for token in tokens
+        ):
+            return None
+        # A leading ``:`` keeps ``[[`` from reading as a conditional command.
+        restored = _restore_words(tokens, literals, dirs)
+        values = _split_fields([":", *tokens], [":", *restored], literals, dirs)[1:]
+    if values is None or any(not _NON_LITERAL.isdisjoint(value) for value in values):
+        return None
+    return [str(value) for value in values]
+
+
+def _evidence_key(entry: tuple[list[str], str]) -> tuple[object, ...]:
+    words, cwd = entry
+    # Redirect words carry attributes, such as their descriptor, beside the text.
+    return (
+        cwd,
+        *((type(word), word, repr(getattr(word, "__dict__", None))) for word in words),
+    )
+
+
+def _run_loop(
+    piece: _Piece,
+    dirs: _Dirs,
+    depth: int,
+    out: list[tuple[list[str], str]],
+    literals: dict[str, str],
+    *,
+    persist_dir: bool,
+    bind: bool,
+) -> bool:
+    """Walk a ``for`` or ``select`` body with its variable bound to each word.
+
+    A ``for`` variable keeps the last word after the loop. ``select`` binds
+    the word read from input, so the variable is unknown afterwards. A list
+    that is unknown or too long walks the body once with the variable unknown.
+    Commands a later iteration repeats exactly are reported once.
+    """
+    name = piece.loop_name
+    values: list[str] | None = None
+    bindable = (
+        _VARIABLE_NAME.fullmatch(name) is not None
+        and not dirs.is_readonly(name)
+        and dirs.variable_attributes(name).reference is None
+    )
+    if bindable:
+        values = _loop_values(piece, literals, dirs)
+    weight = dirs.loop_weight
+    if values is None or not values or weight * len(values) > _LOOP_ITERATION_LIMIT:
+        if bindable:
+            _forget_binding(dirs.assignments, name)
+        return _run_list(
+            piece.body, dirs, depth, out, literals, persist_dir=persist_dir, bind=bind
+        )
+    seen: set[tuple[object, ...]] = set()
+    ok = True
+    repeat = dirs.loop_repeat
+    dirs.loop_weight = weight * len(values)
+    try:
+        for position, value in enumerate(values):
+            dirs.loop_repeat = repeat or position > 0
+            # As with ``name=value``, an array keeps its other elements.
+            dirs.assignments[name] = value
+            if f"{name}[0]" in dirs.assignments:
+                dirs.assignments[f"{name}[0]"] = value
+            start = len(out)
+            ok = _run_list(
+                piece.body,
+                dirs,
+                depth,
+                out,
+                literals,
+                persist_dir=persist_dir,
+                bind=bind,
+            )
+            fresh = []
+            for entry in out[start:]:
+                key = _evidence_key(entry)
+                if key not in seen:
+                    seen.add(key)
+                    fresh.append(entry)
+            out[start:] = fresh
+            if dirs.exit_status is not None or dirs.abort_shell:
+                break
+    finally:
+        dirs.loop_weight = weight
+        dirs.loop_repeat = repeat
+    if piece.select:
+        _forget_binding(dirs.assignments, name)
     return ok
 
 
@@ -10670,8 +11124,8 @@ def _run_compound(
         # be set by a caller, so the body runs once like any other loop.
         if piece.saw_in and not piece.words:
             return True
-        return _run_list(
-            piece.body, dirs, depth, out, literals, persist_dir=persist_dir, bind=bind
+        return _run_loop(
+            piece, dirs, depth, out, literals, persist_dir=persist_dir, bind=bind
         )
     if piece.kind == "case":
         subject = _shown_word(piece.words[0], literals, dirs) if piece.words else ""
@@ -10713,6 +11167,8 @@ def _run_pipeline(
     background: bool = False,
 ) -> bool:
     multi = len(pipeline.pieces) > 1
+    if dirs.loop_repeat:
+        dirs.loop_budget[0] -= 1
     target = dirs if persist_dir else _copy_dirs(dirs)
     last = True
     all_ok = True
@@ -10972,6 +11428,7 @@ def _run_simple(
     if commandless:
         # Bash uses the status of a direct stdin redirect in a null command.
         return substitution_status or redirects.replaces_stdin
+    environment = _prefix_assignments(*source, dirs.assignments) if source else {}
     if function:
         return _run_user_function(
             words[0],
@@ -10980,8 +11437,8 @@ def _run_simple(
             out,
             call_redirects=redirects,
             arguments=_positional_words(words),
+            environment=environment,
         )
-    environment = _prefix_assignments(*source, dirs.assignments) if source else {}
     launch = _Launch(dirs, environment)
     _note_generated_file(words, cwd)
     if persist_dir:
